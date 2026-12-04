@@ -403,7 +403,7 @@ fn beat_builtins(builder: &mut GlobalsBuilder) {
     }
 
     /// Journal entries, oldest first, as dicts: ts, unit, pid, priority, message. `since` as journalctl takes it
-    /// ("-30d", "2026-10-01"), `grep` a regex on the message, `limit` the newest N entries. `kernel`: the kernel's
+    /// ("-30d", "2026-10-01"), `grep` a regex on the message, `limit` the newest N entries (the run's notes say when it left older ones out). `kernel`: the kernel's
     /// messages only, this boot (what dmesg shows).
     fn journal<'v>(
         #[starlark(require = named, default = false)] kernel: bool,

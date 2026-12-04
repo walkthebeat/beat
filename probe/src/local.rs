@@ -695,7 +695,12 @@ impl Host for LocalHost {
 
     fn journal(&self, opts: &JournalOptions) -> HostResult<Vec<serde_json::Value>> {
         let j = self.journal.as_ref().ok_or_else(|| HostError::Source("journal(): no journal on this host".into()))?;
-        j.entries(opts)
+        let (rows, cut) = j.entries(opts)?;
+        if cut {
+            self.note(format!("journal(): more entries than limit={}; the newest {} returned, older ones left out",
+                              opts.limit, opts.limit));
+        }
+        Ok(rows)
     }
 
     fn sample(&self, patterns: &[String], seconds: f64) -> HostResult<Sample> {

@@ -72,7 +72,8 @@ beat-sensor: leave them out of unit and process lists, or every run looks like a
                                       join or an IN list over a query per item.
   journal(unit=, since=, grep=, limit=1000) -> list[dict]   .ts .unit .pid .priority .message, oldest first;
                                       since as journalctl takes it ("-30d", "2026-10-01"); grep: a regex
-                                      kernel=True: the kernel's messages, this boot (what dmesg shows)
+                                      kernel=True: the kernel's messages, this boot (what dmesg shows);
+                                      past limit, the newest entries are kept and the notes say so
   sample(patterns, seconds=1) -> struct   the files matching the globs read, then read again `seconds` later
                                       (at most 60): .seconds (measured) .before .after ({path: content}); for
                                       counters in /proc and /sys. A process gone by then is missing from .after.

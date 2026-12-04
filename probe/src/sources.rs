@@ -472,13 +472,14 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn entries(&self, o: &JournalOptions) -> HostResult<Vec<Value>> {
+    /// The entries, oldest first, and whether `o.limit` cut older ones off (one more is asked for, to tell).
+    pub fn entries(&self, o: &JournalOptions) -> HostResult<(Vec<Value>, bool)> {
         let mut argv = vec![
             self.journalctl.to_string_lossy().into_owned(),
             "--output=json".into(),
             "--no-pager".into(),
             "--quiet".into(),
-            format!("--lines={}", o.limit),
+            format!("--lines={}", o.limit + 1),
         ];
         if o.kernel {
             argv.push("--dmesg".into());
@@ -511,7 +512,9 @@ impl Journal {
         }
         // journalctl prints --grep results newest first: order by time here, so "oldest first" holds either way.
         rows.sort_by_key(|(us, _)| *us);
-        Ok(rows.into_iter().map(|(_, r)| r).collect())
+        let cut = rows.len() > o.limit;
+        let skip = rows.len().saturating_sub(o.limit);
+        Ok((rows.into_iter().skip(skip).map(|(_, r)| r).collect(), cut))
     }
 }
 
@@ -551,6 +554,26 @@ mod tests {
     use serde_json::Value;
     use super::bind;
     use serde_json::json;
+
+    #[test]
+    fn the_journal_keeps_the_newest_entries_and_says_when_the_limit_cut() {
+        use std::os::unix::fs::PermissionsExt;
+        // A journalctl that prints three entries, newest first as --grep does, whatever --lines asks.
+        let dir = std::env::temp_dir().join(format!("beat-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("journalctl");
+        let line = |s: u32| format!(r#"{{"__REALTIME_TIMESTAMP":"{s}000000","MESSAGE":"m{s}"}}"#);
+        std::fs::write(&fake, format!("#!/bin/sh\necho '{}'\necho '{}'\necho '{}'\n", line(3), line(2), line(1))).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let j = super::Journal { journalctl: fake };
+        let ask = |limit| crate::host::JournalOptions { kernel: false, unit: None, since: None, grep: None, limit };
+        let messages = |rows: &[Value]| rows.iter().map(|r| r["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (rows, cut) = j.entries(&ask(2)).unwrap();
+        assert_eq!((messages(&rows), cut), (vec!["m2".to_string(), "m3".to_string()], true));
+        let (rows, cut) = j.entries(&ask(3)).unwrap();
+        assert_eq!((messages(&rows).len(), cut), (3, false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn binds_outside_literals() {
