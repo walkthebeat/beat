@@ -142,6 +142,53 @@ def test_mcp_run_caps_but_catalog_does_not(monkeypatch):
     assert "cut" not in c and len(c["osquery_tables"]) == len(big)
 
 
+def _survey_reply(dimensions: int, slots: int) -> dict:
+    """A survey's reply shaped like a discovery's (2026-11-29: 79-111 KB, most of it dimensions' slot lists)."""
+    dims = [{"id": d, "slots": [f"log:app#{t:016x}|p{d}" for t in range(slots)]} for d in range(dimensions)]
+    return {"ok": True, "survey": "s1", "asked": ["a", "b"], "answers": [{"hosts": ["a", "b"], "outcome": "ok"}],
+            "analysis": {"slots": {"count": dimensions * slots}, "dimensions": dims},
+            "logs": {"app": {"templates": [{"template": f"t{t} " + "x" * 100, "lines": t} for t in range(200)]}}}
+
+
+def test_a_large_survey_reply_is_cut_to_the_first_items_of_its_lists_and_says_so():
+    from beat import mcp
+    out = _survey_reply(8, 300)
+    assert mcp._size(out) > mcp.RUN_MAX_BYTES
+    r = mcp._fit(out, ("analysis", "logs"), "the rest")
+    assert mcp._size({**r, "cut": None}) <= mcp.RUN_MAX_BYTES
+    assert r["answers"] == out["answers"] and r["survey"] == "s1"  # what is not named stays whole
+    dims = r["analysis"]["dimensions"]
+    assert dims[0]["slots"][0] == out["analysis"]["dimensions"][0]["slots"][0] and dims[0]["slots"][-1].endswith("more")
+    assert r["cut"]["lists_cut"] > 0 and r["cut"]["the_rest"] == "the rest"
+    small = _survey_reply(1, 3)
+    assert mcp._fit(small, ("analysis", "logs"), "x") is small
+
+
+def test_a_run_answer_with_a_long_print_keeps_its_ends():
+    from beat import mcp
+    diag = "start " + "y" * 73_000 + " the error"
+    r = mcp._fit({"ok": True, "survey": "s1", "diag": diag, "records": []}, ("diag", "error"), "x")
+    assert mcp._size({**r, "cut": None}) <= mcp.RUN_MAX_BYTES
+    assert r["diag"].startswith("start ") and r["diag"].endswith(" the error") and "characters cut" in r["diag"]
+    assert r["cut"]["texts_cut"] == 1
+
+
+def test_mcp_survey_and_run_are_cut(monkeypatch):
+    from beat import mcp
+
+    async def report(*a, **k):
+        return _survey_reply(8, 300)
+
+    async def ask_one(*a, **k):
+        return {"ok": True, "survey": "s2", "diag": "z" * 80_000, "records": []}
+    monkeypatch.setattr(mcp.ask, "report", report)
+    monkeypatch.setattr(mcp, "_ask_one", ask_one)
+    r = asyncio.run(mcp._call("survey", {"source": "x"}))
+    assert "cut" in r and mcp._size({**r, "cut": None}) <= mcp.RUN_MAX_BYTES and "`analyze`" in r["cut"]["the_rest"]
+    r = asyncio.run(mcp._call("run", {"host": "a", "source": "x"}))
+    assert "cut" in r and mcp._size({**r, "cut": None}) <= mcp.RUN_MAX_BYTES
+
+
 def test_a_loss_at_the_service_does_not_send_the_agent_to_the_host():
     loss = {"messages_dropped": 3, "hosts": 1, "note": "..."}
     say = " ".join(ask.standing({"ok": 9, "no_answer": 1}, True, 0, loss))

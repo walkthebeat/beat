@@ -4,8 +4,9 @@
 Tools (descriptions say first when to use each: in the agent's terms, not beat's):
 - `survey`: a Starlark question to several hosts (default every live one), answered as the comparison: categories,
   the analysis (analysis.get) and the logs across hosts (logs.get); raw records only on request (ask.report).
-- `run`: a Starlark question to one host (a survey of one); the answer comes back, and the collector keeps it. An
-  answer too large for a tool's output has its log summaries cut, and says so (`cut`).
+- `run`: a Starlark question to one host (a survey of one); the answer comes back, and the collector keeps it.
+Any reply too large for a tool's output (`run`, `survey`, `analyze`, `logs`) is cut, and says so (`cut`): a `run`
+answer's log summaries first, then lists to their first items and long text to its ends (`_fit`).
 - `inventory`: the live sensors (the service's directory), which org they are, and whether this estate repository has
   the host.
 - `catalog`, `describe_osquery_table`: osquery's tables and columns on a host, asked as questions too.
@@ -296,6 +297,46 @@ def _cap_log_summaries(out: dict, budget: int | None = None) -> dict:
     return {**out, "records": kept, "cut": cut}
 
 
+# What _fit tries, in turn, until the reply fits: lists kept to this many items (None: whole), text to this many
+# characters (its start and its end: an error is usually last).
+FIT_LEVELS = [(None, 8000), (64, 4000), (32, 2000), (16, 1000), (8, 500), (4, 300), (2, 200), (1, 100)]
+
+
+def _shorten(v, items: int | None, chars: int, n: list) -> object:
+    if isinstance(v, list):
+        kept = [_shorten(x, items, chars, n) for x in (v if items is None else v[:items])]
+        if items is not None and len(v) > items:
+            n[0] += 1
+            kept.append(f"… {len(v) - items} more")
+        return kept
+    if isinstance(v, dict):
+        return {k: _shorten(x, items, chars, n) for k, x in v.items()}
+    if isinstance(v, str) and len(v) > chars:
+        n[1] += 1
+        head = chars // 4
+        return f"{v[:head]} […{len(v) - chars} characters cut…] {v[len(v) - (chars - head):]}"
+    return v
+
+
+def _fit(out: dict, fields: tuple, the_rest: str, budget: int | None = None) -> dict:
+    """A reply the agent's client can take: over RUN_MAX_BYTES, the lists in `fields` are cut to their first items and
+    their long text to its start and end, a little more each time until it fits, and `cut` says so and where the rest
+    is. Other fields stay whole (a `run` answer's records: _cap_log_summaries)."""
+    budget = RUN_MAX_BYTES if budget is None else budget
+    if _size(out) <= budget:
+        return out
+    for items, chars in FIT_LEVELS:
+        n = [0, 0]
+        r = {**out, **{k: _shorten(out[k], items, chars, n) for k in fields if k in out}}
+        if _size(r) <= budget:
+            break
+    cut = dict(out.get("cut") or {"why": f"this reply was over {budget} bytes, too large for a tool's output: it is cut "
+                                         f"here"})
+    cut.update({"lists_cut": n[0], "texts_cut": n[1], **({"items_kept_per_list": items} if n[0] else {})})
+    cut["the_rest"] = (cut["the_rest"] + "; " if "the_rest" in cut else "") + the_rest
+    return {**r, "cut": cut}
+
+
 def _size(v: dict) -> int:
     return len(json.dumps(v, default=str))
 
@@ -371,21 +412,30 @@ async def _call(name: str, args: dict) -> dict:
             hosts, target = sel["hosts"], {**target, "subjects": sel["subjects"], "selector": sel["selector"]}
         r = await ask.report(qname, source, hosts, min(int(args.get("timeout") or 120), 300),
                              int(args.get("history") or 3), bool(args.get("records")), via="beat-mcp", **target)
-        return {"ok": True, **({"selected": kube.summary(sel)} if "subjects" in target else {}), **r}
+        return _fit({"ok": True, **({"selected": kube.summary(sel)} if "subjects" in target else {}), **r},
+                    ("analysis", "logs", "drift"),
+                    f"`analyze` and `logs` with survey {r['survey']!r} give the analysis and the logs on their own, "
+                    f"`logs` one log at a time (log=); `query` for the records (`observations` where survey_id = "
+                    f"{r['survey']!r})")
     if name == "run":
-        return _cap_log_summaries(await _ask_one(host, args.get("name") or "probe.star", args.get("source", ""),
-                                                 int(args.get("timeout") or 120), bool(args.get("profile")),
-                                                 args.get("params") or None, args.get("why") or None))
+        r = _cap_log_summaries(await _ask_one(host, args.get("name") or "probe.star", args.get("source", ""),
+                                              int(args.get("timeout") or 120), bool(args.get("profile")),
+                                              args.get("params") or None, args.get("why") or None))
+        return _fit(r, ("diag", "error"), "the answer is whole in the survey; print() less, or a part at a time")
     if name == "analyze":
         params = {k: args[k] for k in ("survey", "history") if args.get(k) is not None}
         try:
-            return {"ok": True, **await ask.api("analysis.get", params)}
+            return _fit({"ok": True, **await ask.api("analysis.get", params)}, ("analysis", "drift"),
+                        "`query` for the records the analysis was made from (`observations` where survey_id = the "
+                        "survey)")
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}
     if name == "logs":
         params = {k: args[k] for k in ("survey", "log", "min_lines") if args.get(k) is not None}
         try:
-            return {"ok": True, **await ask.api("logs.get", params)}
+            return _fit({"ok": True, **await ask.api("logs.get", params)}, ("logs",),
+                        "`logs` with log= for one log, min_lines= to leave out the small templates; `query` for "
+                        "`log_minutes` and `log_values`")
         except RuntimeError as e:  # an error reply (no such survey or log) or no collector
             return {"ok": False, "error": str(e)}
     if name == "query":
