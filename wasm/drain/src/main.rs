@@ -18,9 +18,10 @@
 //!      template's literal tokens that hold a digit are parameters too (`[1497]`, `8.140s`, `2026/11/06`): Drain
 //!      keeps a token literal until it has seen it vary, so one message's text, and its id, would otherwise depend
 //!      on the window (a pid seen once, a date before midnight). The literal is the parameter's value: nothing lost;
-//!    - curated (--templates '["template", ...]'): the given templates only, matched exactly (`<*>` matches one
-//!      token), so answers from different hosts name the same templates; lines that match none are mined
-//!      separately and reported as `"new": true`.
+//!    - curated (--templates '["template", ...]'): the given templates only, matched exactly, so answers from
+//!      different hosts name the same templates: `<*>` alone matches one token, and inside a token it matches part
+//!      of one (`/api/orders/<*>`, `pool=<*>`), at least one character. When several match a line, the one with
+//!      the fewest `<*>` wins. Lines that match none are mined separately and reported as `"new": true`.
 //! 3. Per template: a stable id (FNV-1a of its text: equal across hosts and runs), its text, the lines it matched,
 //!    per parameter (`<*>`) its distinct values with counts (the `cap` most frequent) and min/max when all are
 //!    numbers, the first `examples` lines (masked unless --raw-examples), and `minutes`: its lines per minute,
@@ -100,6 +101,8 @@ fn default_masks() -> Vec<Mask> {
         m("TIME", r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b", any),
         // syslog's program[pid]: keeps the program, masks the pid
         m("PID", r"\w\[(?P<v>\d+)\]:", any),
+        // a pid in brackets as a token of its own: Python logging's `INFO [4711] app: ...`
+        m("PID", r"(?:^|\s)\[(?P<v>\d+)\](?:\s|:|$)", any),
         m("HEX", r"\b0[xX][0-9a-fA-F]+\b", any),
         m("HEX", r"\b[0-9a-fA-F]{8,}\b", mixed_hex),
     ]
@@ -175,15 +178,6 @@ fn label(v: &str) -> bool {
     let unit = core.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let core = if unit.ends_with(digit) && core.len() - unit.len() <= 2 { unit } else { core };
     core.contains(|c: char| c.is_ascii_alphabetic()) && core.split(|c: char| !digit(c)).all(|run| run.len() <= 3)
-}
-
-fn render(t: &drain3::Template) -> String {
-    // tokens() holds only the literal tokens; parameter positions come from is_param
-    let mut lit = t.tokens().iter();
-    (0..t.token_count())
-        .map(|i| if t.is_param(i) { "<*>".to_string() } else { lit.next().unwrap().to_string() })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 struct Settings {
@@ -320,16 +314,69 @@ fn mine(lines: &[Line], s: &Settings, new: bool, acc: &mut BTreeMap<String, Acc>
     Ok(())
 }
 
-/// The curated templates, each parsed as its own (similarity 1.0: no two merge), for exact matching: `<*>` matches
-/// one token. Returns the matcher and the templates' text by the crate's ids.
-fn curated(seeds: &[String], s: &Settings) -> Result<(drain3::Matcher, BTreeMap<usize, String>), String> {
-    let seeds: Vec<String> = seeds.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
-    let m = drain3::train(&seeds, config(s, 1.0)).map_err(|e| format!("templates: {e}"))?;
-    let text: BTreeMap<usize, String> = m.templates().iter().map(|t| (t.id(), render(t))).collect();
-    if text.len() != seeds.len() {
-        return Err(format!("templates: {} given, {} distinct after parsing", seeds.len(), text.len()));
+/// One token of a curated template: a literal, `<*>` (any one token), or a token with `<*>` inside (a regex).
+enum Part {
+    Literal(String),
+    Any,
+    Within(Regex),
+}
+
+/// The curated templates (the module docs): each one's text, with its tokens split on whitespace.
+struct Curated {
+    templates: Vec<(String, Vec<Part>, usize)>, // text, parts, how many `<*>`
+}
+
+impl Curated {
+    fn new(seeds: &[String]) -> Result<Curated, String> {
+        let texts: BTreeSet<String> = seeds.iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let mut templates = Vec::new();
+        for text in texts.into_iter().filter(|t| !t.is_empty()) {
+            let mut parts = Vec::new();
+            for tok in text.split_whitespace() {
+                parts.push(if tok == "<*>" {
+                    Part::Any
+                } else if tok.contains("<*>") {
+                    let re = tok.split("<*>").map(regex::escape).collect::<Vec<_>>().join("(.+?)");
+                    Part::Within(Regex::new(&format!("^{re}$")).map_err(|e| format!("templates: {tok}: {e}"))?)
+                } else {
+                    Part::Literal(tok.to_string())
+                });
+            }
+            let n = text.matches("<*>").count();
+            templates.push((text, parts, n));
+        }
+        // the most specific first: fewer `<*>`, then the text, so the choice does not depend on the order given
+        templates.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+        Ok(Curated { templates })
     }
-    Ok((m, text))
+
+    fn texts(&self) -> impl Iterator<Item = &String> {
+        self.templates.iter().map(|(t, _, _)| t)
+    }
+
+    /// The template a (masked) line matches, and its parameters' values in order.
+    fn match_line(&self, line: &str) -> Option<(&String, Vec<String>)> {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        'next: for (text, parts, _) in &self.templates {
+            if parts.len() != toks.len() {
+                continue;
+            }
+            let mut args = Vec::new();
+            for (p, tok) in parts.iter().zip(&toks) {
+                match p {
+                    Part::Literal(l) if l == tok => {}
+                    Part::Literal(_) => continue 'next,
+                    Part::Any => args.push(tok.to_string()),
+                    Part::Within(re) => match re.captures(tok) {
+                        Some(c) => args.extend(c.iter().skip(1).flatten().map(|g| g.as_str().to_string())),
+                        None => continue 'next,
+                    },
+                }
+            }
+            return Some((text, args));
+        }
+        None
+    }
 }
 
 /// What a summary or extract covered: lines read (all of them, skipped ones too) and the first and last time found
@@ -389,10 +436,7 @@ fn minute(masks: &[Mask], line: &str) -> Option<String> {
 }
 
 fn extract(input: &str, s: &Settings) -> Result<Value, String> {
-    let m = match &s.templates {
-        Some(seeds) => Some(curated(seeds, s)?.0),
-        None => None,
-    };
+    let m = s.templates.as_deref().map(Curated::new).transpose()?;
     let mut matched = 0u64;
     let mut kept = std::collections::VecDeque::new();
     for raw in input.lines() {
@@ -403,7 +447,7 @@ fn extract(input: &str, s: &Settings) -> Result<Value, String> {
         if s.grep.as_ref().is_some_and(|g| !g.is_match(raw)) {
             continue;
         }
-        if m.as_ref().is_some_and(|m| !m.match_line(&mask(&s.masks, raw)).2) {
+        if m.as_ref().is_some_and(|m| m.match_line(&mask(&s.masks, raw)).is_none()) {
             continue;
         }
         matched += 1;
@@ -443,17 +487,17 @@ fn summarize(input: &str, s: &Settings) -> Result<Value, String> {
     match &s.templates {
         None => mine(&lines, s, false, &mut acc)?,
         Some(seeds) => {
-            let (m, text) = curated(seeds, s)?;
-            for t in text.values() {
+            let m = Curated::new(seeds)?;
+            for t in m.texts() {
                 acc.entry(t.clone()).or_default();
             }
             let mut rest = Vec::new();
             for (masked, raw, minute) in lines {
-                let (id, args, ok) = m.match_line(&masked);
-                if ok {
-                    acc.get_mut(&text[&id]).unwrap().add(args, if s.raw_examples { &raw } else { &masked }, minute.as_ref(), s);
-                } else {
-                    rest.push((masked, raw, minute));
+                match m.match_line(&masked) {
+                    Some((text, args)) => {
+                        acc.get_mut(text).unwrap().add(args, if s.raw_examples { &raw } else { &masked }, minute.as_ref(), s)
+                    }
+                    None => rest.push((masked, raw, minute)),
                 }
             }
             mine(&rest, s, true, &mut acc)?;
@@ -682,6 +726,28 @@ mod tests {
     }
 
     #[test]
+    fn a_curated_wildcard_matches_part_of_a_token() {
+        let log = "GET /api/orders/C-0023 200\nGET /api/orders/C-0107 200\nGET /api/orders/ 404\nGET /health 200\n";
+        let v = run(log, &["--templates", r#"["GET /api/orders/<*> <*>", "GET <*> <*>"]"#]);
+        let t: BTreeMap<String, &Value> =
+            v["templates"].as_array().unwrap().iter().map(|t| (t["template"].as_str().unwrap().into(), t)).collect();
+        assert_eq!(t["GET /api/orders/<*> <*>"]["count"], 2);  // the more specific wins over GET <*> <*>
+        assert_eq!(t["GET /api/orders/<*> <*>"]["params"][0]["values"], json!([["C-0023", 1], ["C-0107", 1]]));
+        assert_eq!(t["GET <*> <*>"]["count"], 2);  // an empty part does not match: /api/orders/ is GET <*> <*>
+        let v = run("pool=primary size=5\n", &["--extract", "--templates", r#"["pool=<*> size=<*>"]"#]);
+        assert_eq!(v["matched"], 1);
+    }
+
+    #[test]
+    fn a_bracketed_pid_is_masked() {
+        let m = default_masks();
+        assert_eq!(mask(&m, "INFO [4711] orders_api: ready"), "INFO [<PID>] orders_api: ready");
+        assert_eq!(mask(&m, "sshd[22]: Accepted"), "sshd[<PID>]: Accepted");
+        assert_eq!(mask(&m, "[42] started"), "[<PID>] started");
+        assert_eq!(mask(&m, "items[3] = x"), "items[3] = x");  // an index is not a pid
+    }
+
+    #[test]
     fn extracts_are_raw_lines_of_a_template_and_a_pattern() {
         let log = "Jul  1 10:00:00 h sshd[1]: Invalid user admin from 10.0.0.1\n\
                    Jul  1 10:00:01 h sshd[2]: Accepted password for root from 10.0.0.2\n\
@@ -710,12 +776,12 @@ mod tests {
     #[test]
     fn one_message_one_id_whatever_the_window() {
         // one pid seen: Drain keeps `[1497]` literal; two: a parameter. The template and its id must not differ.
-        let a = run("worker [1497] took 8.140s\n", &[]);
-        let b = run("worker [1497] took 8.140s\nworker [1502] took 0.2s\n", &[]);
-        assert_eq!(templates(&a), vec!["worker <*> took <*>"]);
+        let a = run("job #1497 took 8.140s\n", &[]);
+        let b = run("job #1497 took 8.140s\njob #1502 took 0.2s\n", &[]);
+        assert_eq!(templates(&a), vec!["job <*> took <*>"]);
         assert_eq!(templates(&a), templates(&b));
         assert_eq!(a["templates"][0]["id"], b["templates"][0]["id"]);
-        assert_eq!(a["templates"][0]["params"][0]["values"], json!([["[1497]", 1]]));  // the literal is the value
+        assert_eq!(a["templates"][0]["params"][0]["values"], json!([["#1497", 1]]));  // the literal is the value
         assert_eq!(b["templates"][0]["params"][1]["values"], json!([["0.2s", 1], ["8.140s", 1]]));
         // curated templates are the asker's text, as given
         let v = run("GET 200\n", &["--templates", r#"["GET 200"]"#]);

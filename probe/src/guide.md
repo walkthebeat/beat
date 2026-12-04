@@ -180,7 +180,8 @@ Logs (when drain is among the tools; input: path= a file, tail= its last N lines
                                       the same in every window), and <TIME> <IP> <UUID> <HEX> <PID> are masked. Pass the host's names in self_names (they become <SELF>, so
                                       templates compare across hosts) and header=3 for syslog-style files.
                                       templates=[...] (from an earlier summary): match exactly those, so hosts
-                                      report the same ones; other lines come back mined, with new=True.
+                                      report the same ones; other lines come back mined, with new=True. A <*>
+                                      inside a token matches part of it: "GET /api/orders/<*> <*>".
   emit_log_summary(name, summary)     records in one shape: subject log:<name>#<template id>; keys template,
                                       lines_count, p<i> (one per value), p<i>_distinct_count, example, new,
                                       lines_count@<minute>; for categorical parameters p<i>=<value> and
