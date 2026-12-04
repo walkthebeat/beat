@@ -217,7 +217,8 @@ fn journal() {
     assert!(has(&r, "journal", "2025-10-03T00:00:00Z", "nginx.service|42|6|Reloading nginx"), "{r:#}");
     assert!(has(&r, "journal", "2025-10-03T00:01:00Z", "nginx.service|None|6|hi"), "bytes decoded: {r:#}");
     let args = records(&r).into_iter().find(|x| x.2.contains("args:")).unwrap().2;
-    for a in ["--output=json", "--lines=5", "--unit=nginx.service", "--since=-30d", "--grep=Reload"] {
+    // limit=5 asks for one more, to tell when the limit cut.
+    for a in ["--output=json", "--lines=6", "--unit=nginx.service", "--since=-30d", "--grep=Reload"] {
         assert!(args.contains(a), "{a} missing: {args}");
     }
     assert!(!args.contains("--dmesg"), "{args}");

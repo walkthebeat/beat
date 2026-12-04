@@ -72,7 +72,8 @@ beat-sensor: leave them out of unit and process lists, or every run looks like a
                                       join or an IN list over a query per item.
   journal(unit=, since=, grep=, limit=1000) -> list[dict]   .ts .unit .pid .priority .message, oldest first;
                                       since as journalctl takes it ("-30d", "2026-10-01"); grep: a regex
-                                      kernel=True: the kernel's messages, this boot (what dmesg shows)
+                                      kernel=True: the kernel's messages, this boot (what dmesg shows);
+                                      past limit, the newest entries are kept and the notes say so
   sample(patterns, seconds=1) -> struct   the files matching the globs read, then read again `seconds` later
                                       (at most 60): .seconds (measured) .before .after ({path: content}); for
                                       counters in /proc and /sys. A process gone by then is missing from .after.
@@ -179,7 +180,8 @@ Logs (when drain is among the tools; input: path= a file, tail= its last N lines
                                       the same in every window), and <TIME> <IP> <UUID> <HEX> <PID> are masked. Pass the host's names in self_names (they become <SELF>, so
                                       templates compare across hosts) and header=3 for syslog-style files.
                                       templates=[...] (from an earlier summary): match exactly those, so hosts
-                                      report the same ones; other lines come back mined, with new=True.
+                                      report the same ones; other lines come back mined, with new=True. A <*>
+                                      inside a token matches part of it: "GET /api/orders/<*> <*>".
   emit_log_summary(name, summary)     records in one shape: subject log:<name>#<template id>; keys template,
                                       lines_count, p<i> (one per value), p<i>_distinct_count, example, new,
                                       lines_count@<minute>; for categorical parameters p<i>=<value> and
@@ -206,5 +208,7 @@ as /etc/os-release, works when it is a whole argument: pipe(["wc", "-l"], stdin 
   <tool>(*args, stdin="") -> struct   .stdout .stderr .status (list of exit codes) .ok
   pipe([tool, arg...], [tool, arg...], stdin="")   the same, stdout of each into the next
   A non-zero exit is a value, not a failure: check .ok or .status yourself.
+  Arguments are paths and options; text goes in stdin=, as for any Unix tool: awk(prog, stdin = "\n".join(lines)) for
+  part of a file (journal() messages, the lines a log_extract matched, read(path).splitlines()[-500:]).
   Available tools: {tools}
   A binary's text (paths, messages, format strings): pipe(["cat", path], ["strings", "-n", "6"]).
