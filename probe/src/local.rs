@@ -494,10 +494,13 @@ impl LocalHost {
         let join = |name: &str| if prefix == "/" { format!("/{name}") } else { format!("{prefix}/{name}") };
         if *first == "**" {
             self.expand(prefix, rest, out);
+            // A last `**` matches everything below, files too; elsewhere it stands for directories only.
             for name in self.names(prefix) {
                 let p = join(&name);
                 if self.resolve(&p).is_some_and(|(m, rel)| m.symlink_metadata(&rel).is_ok_and(|md| md.dir)) {
                     self.expand(&p, comps, out);
+                } else if rest.is_empty() {
+                    out.push(p);
                 }
             }
         } else if first.contains(['*', '?', '[']) {
@@ -946,6 +949,16 @@ mod scan_tests {
         assert!(h.is_secret("/var/run/secrets/kubernetes.io/serviceaccount/token"));
         assert!(h.is_secret("/var/lib/rancher/k3s/server/token") && h.is_secret("/etc/rancher/k3s/k3s.yaml"));
         assert!(!h.is_secret("/var/lib/kubelet/pods/0b1c/volumes/kubernetes.io~configmap/c/app.conf"), "a ConfigMap is not");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_last_double_star_matches_files_as_well_as_directories() {
+        let (root, h) = host(&["opt/hpc/bin/run", "opt/hpc/etc/a.conf", "opt/hpc/README"]);
+        assert_eq!(h.glob("/opt/hpc/**").unwrap(),
+                   ["/opt/hpc", "/opt/hpc/README", "/opt/hpc/bin", "/opt/hpc/bin/run", "/opt/hpc/etc", "/opt/hpc/etc/a.conf"]);
+        assert_eq!(h.glob("/opt/**/*.conf").unwrap(), ["/opt/hpc/etc/a.conf"]);
+        assert_eq!(h.glob("/opt/**/etc").unwrap(), ["/opt/hpc/etc"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
