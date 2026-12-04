@@ -208,5 +208,7 @@ as /etc/os-release, works when it is a whole argument: pipe(["wc", "-l"], stdin 
   <tool>(*args, stdin="") -> struct   .stdout .stderr .status (list of exit codes) .ok
   pipe([tool, arg...], [tool, arg...], stdin="")   the same, stdout of each into the next
   A non-zero exit is a value, not a failure: check .ok or .status yourself.
+  Arguments are paths and options; text goes in stdin=, as for any Unix tool: awk(prog, stdin = "\n".join(lines)) for
+  part of a file (journal() messages, the lines a log_extract matched, read(path).splitlines()[-500:]).
   Available tools: {tools}
   A binary's text (paths, messages, format strings): pipe(["cat", path], ["strings", "-n", "6"]).
