@@ -20,7 +20,8 @@ run, with its first renewal weeks away, and that the next reboot would be that c
 
 We run beat against scenarios in our labs and on our own hosts: faults we injected, and some we did not know were
 there. In a simulated 1000-node Slurm cluster, it tied 47 failing nodes to one user's new build in about 5 minutes. A
-plain discovery of a fresh 16-node cluster found three nodes running every job from `/tmp`, and traced it to a race
+plain discovery of a fresh 16-node cluster found three nodes starting every job in `/tmp` instead of the user's home
+directory, where jobs should start: to those nodes the home, shared over NFS, did not exist. It traced that to a race
 in our own provisioning that nobody had planted. When a job hung on hosts that looked fine, it followed the hang down
 to a paused cloud volume, and said the trigger was not identified rather than make one up. On a two-node Kubernetes
 cluster where four new workloads never started, it named four different causes from the cluster's API in about a
