@@ -56,7 +56,9 @@ DESCRIBE = """def main():
 # Shown by the client in the agent's system prompt, even while the tools themselves are deferred (loaded on demand):
 # so this is where the agent learns which tool answers which kind of question.
 INSTRUCTIONS = """beat reaches this estate's hosts read-only, through sensors that run Starlark probes. Pick the tool by \
-the question, and load it first if your client defers tools (e.g. ToolSearch select:mcp__beat__survey):
+the question. If your client defers tools, load all of these at once before the first call (survey, run, logs, \
+query, analyze, inventory), not one at a time as each step needs it: without logs and query, what beat already \
+recorded is out of reach.
 - About more than one host (what differs, which host is the odd one out, what normal looks like across a tier, what \
 changed since last time, whether a deploy changed anything): `survey`. One call; the reply is the comparison: hosts \
 grouped by identical answer, the differences with their hosts, rare values, inconsistencies, what was seen before \

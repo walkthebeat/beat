@@ -14,8 +14,11 @@ tell the SRE what it said. Do not edit `beat.json` or run from another directory
 ## Which tool for which question
 
 beat does the comparing, counting and log grouping for you; your job is to ask the right question of the right
-hosts and interpret the answer. Load the MCP tools you need first if they are deferred (ToolSearch
-`select:mcp__beat__survey,mcp__beat__run,...`).
+hosts and interpret the answer. If your client defers MCP tools, load all of beat's at once, before the first
+call: `survey`, `run`, `logs`, `query`, `analyze` and `inventory` (Claude Code: ToolSearch
+`select:mcp__beat__survey,mcp__beat__run,mcp__beat__logs,mcp__beat__query,mcp__beat__analyze,mcp__beat__inventory`;
+another client: its tool search, for each of them). Loading only the tool the first step needs hides the rest:
+without `logs` and `query` you cannot ask what beat already recorded, and you end up counting by hand.
 
 | The SRE asks | Use |
 | --- | --- |
