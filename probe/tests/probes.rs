@@ -226,6 +226,20 @@ fn journal() {
     assert!(kernel.contains("--dmesg"), "{kernel}");
 }
 
+#[test]
+fn journal_grep_without_a_match_is_no_entries() {
+    let r = run_probe("journal-no-match.star");
+    assert_eq!(r["outcome"], "ok", "{r:#}");
+    assert!(has(&r, "journal_none", "n", "0"), "{r:#}");
+}
+
+#[test]
+fn journal_bad_pattern_fails() {
+    let r = run_probe("journal-bad-pattern.star");
+    assert_eq!(r["outcome"], "error", "{r:#}");
+    assert!(r.to_string().contains("Bad pattern"), "journalctl's reason reaches the answer: {r:#}");
+}
+
 fn has_drain() -> bool {
     tools().is_some_and(|t| t.manifest().contains_key("drain"))
 }
