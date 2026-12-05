@@ -16,8 +16,9 @@ use crate::host::{HostError, HostResult, JournalOptions};
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 64 << 20;
 
-/// Runs a program with a timeout; stdout if it exits 0.
-fn run(argv: &[String], cwd: &Path, what: &str) -> HostResult<Vec<u8>> {
+/// Runs a program with a timeout. The command's exit code (None if a signal ended it), its output and the start of its stderr: the caller decides
+/// which exit codes are failures.
+fn run_status(argv: &[String], cwd: &Path, what: &str) -> HostResult<(Option<i32>, Vec<u8>, String)> {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(cwd)
@@ -49,15 +50,13 @@ fn run(argv: &[String], cwd: &Path, what: &str) -> HostResult<Vec<u8>> {
     if stdout.len() > OUTPUT_LIMIT {
         return Err(HostError::Limit(format!("{what}: output over {OUTPUT_LIMIT} bytes")));
     }
+    let mut err = String::new();
     if !status.success() {
-        let mut err = String::new();
         if let Some(mut e) = child.stderr.take() {
             let _ = (&mut e).take(4096).read_to_string(&mut err);
         }
-        let msg = if err.trim().is_empty() { String::from_utf8_lossy(&stdout).into_owned() } else { err };
-        return Err(HostError::Source(format!("{what} failed: {}", msg.trim())));
     }
-    Ok(stdout)
+    Ok((status.code(), stdout, err))
 }
 
 /// osquery through one `osqueryi --json` session per probe run, its queries on stdin (docs/hosted.md H25). One
@@ -493,7 +492,14 @@ impl Journal {
         if let Some(g) = &o.grep {
             argv.push(format!("--grep={g}"));
         }
-        let out = run(&argv, Path::new("/"), "journal")?;
+        // With --grep, journalctl exits 1 and prints nothing when no entry matches (systemd 249 to 255, seen
+        // 2026-12-05): that is an empty answer, not a failure. A bad pattern also exits 1, and says why on stderr.
+        let (code, out, err) = run_status(&argv, Path::new("/"), "journal")?;
+        let no_match = o.grep.is_some() && code == Some(1) && out.is_empty() && err.trim().is_empty();
+        if code != Some(0) && !no_match {
+            let msg = if err.trim().is_empty() { String::from_utf8_lossy(&out).into_owned() } else { err };
+            return Err(HostError::Source(format!("journal failed: {}", msg.trim())));
+        }
         let mut rows = Vec::new();
         for line in String::from_utf8_lossy(&out).lines().filter(|l| !l.trim().is_empty()) {
             let e: Map<String, Value> = serde_json::from_str(line).map_err(|e| HostError::Source(format!("journal: {e}")))?;
