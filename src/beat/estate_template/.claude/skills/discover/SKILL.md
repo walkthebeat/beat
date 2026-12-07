@@ -21,8 +21,9 @@ Outputs:
 
 1. **Context, at once.** Run every probe there is, on every host, in one go: `@BEAT@ probes run <hosts...>` (no
    hosts: every trusted live sensor). That is the estate's `probes/` and beat's default pack (`@BEAT@ probes` lists
-   them), all in flight together, in about a minute, and their facts committed. **Tell the SRE what they show
-   before exploring further**: what each host is, what runs, what stands out. Then read `annotations/`, the probes'
+   them), all in flight together, in about a minute, and their facts committed. Compare the hosts with
+   `analyze <survey id>` (it prints one per probe), not by reading `hosts/*/facts/*.jsonl` yourself: beat groups the hosts
+   by answer and shows the odd ones out. **Tell the SRE what they show before exploring further**: what each host is, what runs, what stands out. Then read `annotations/`, the probes'
    headers (what each covers, where it applies, what it cannot see) and `hosts/<host>/`. A failed assertion is
    information: that probe's assumptions do not hold here, which is what discovery should fix. The default pack is
    a reference and a quick start, written for common hosts: expect some of it not to fit, and where it does not,
