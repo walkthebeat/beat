@@ -1,0 +1,15 @@
+[package]
+name = "beat-norm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Learns what normal looks like for each counter and event the sensor watches, and says when something departs from it"
+
+[lib]
+name = "norm"
+
+[dependencies]
+# None: norm is pure computation. Observations come in with their time, signals go out; no I/O, no clock.
+
+[dev-dependencies]
+serde_json = "1"  # examples/replay.rs reads a recording of a sensor's minutes

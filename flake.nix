@@ -59,6 +59,10 @@
       sensorArgs = { pname = "beat-sensor-bin"; version = release; src = ./sensor; strictDeps = true; env = wasm.reproducible; };
       probeDeps = craneLib.buildDepsOnly probeArgs;
       sensorDeps = craneLib.buildDepsOnly sensorArgs;
+      # norm: learns what normal looks like for the counters and events the sensor watches (norm/README.md). A
+      # library the sensor will link; its check runs the models against simulated series.
+      normArgs = { pname = "beat-norm"; version = release; src = ./norm; strictDeps = true; env = wasm.reproducible; };
+      normTest = craneLib.cargoTest (normArgs // { cargoArtifacts = craneLib.buildDepsOnly normArgs; });
       probe = craneLib.buildPackage (probeArgs // { cargoArtifacts = probeDeps; doCheck = false; });
       probeTest = craneLib.cargoTest (probeArgs // {
         cargoArtifacts = probeDeps;
@@ -172,6 +176,7 @@
       checks.${system} = {
         beat-probe-test = probeTest;
         beat-sensor-test = sensorTest;
+        beat-norm-test = normTest;
         # Prebuilt WASM coreutils: starts under wasmtime and reads a mapped directory. Only a smoke run: the tools'
         # correctness is upstream's job, we own the sandbox.
         wasm-coreutils = pkgs.runCommand "beat-wasm-coreutils" { } ''

@@ -1,0 +1,64 @@
+# norm
+
+norm learns what normal looks like for each counter and event the sensor is told to watch, and says when something
+departs from it. It never says whether a departure matters: that is for the agent, which investigates what the
+departures add up to.
+
+It is a library the sensor will link. It has no dependencies, reads no clock and does no I/O: observations come in
+with their time, signals go out. That is what lets the same code run in the sensor and on simulated series.
+
+## What goes in and what comes out
+
+| in | out |
+| --- | --- |
+| `counter(t, name, value)`: one sample an interval (CPU, pressure, log lines per level, ...) | `Up` / `Down`: by how much, from what baseline, and a score |
+| `event(t, key)`: one occurrence (a login, a program run, a file written) | `New`: an event key never seen before |
+| `interval(t)`: closes the interval; each event key's count goes through its rate counter | `Back`: the departure ended, with its peak and duration |
+| the order: settings, and a floor per counter, and whether the counter may adopt a new level | `NewNormal`: the departure lasted and became the baseline |
+| | `Model`: the model a counter uses was chosen, and why |
+
+Nothing is new, and nothing departs, during the first `warmup` intervals: norm is learning.
+
+An event key keeps when it was last seen (the last 8 times) and how often. Its rate is a counter like any other,
+named `rate <key>`.
+
+## The models
+
+Each counter starts by learning for `warmup` samples, then gets a model. Both are constant space.
+
+- **Level:** a moving mean and variance. A sample departs when it is more than `k` standard deviations away, and
+  more than the counter's floor. While it departs, the baseline holds still. It is back when within half of that.
+  After `adopt_after_s`, the departure becomes the new normal, unless the order says the counter may not adopt.
+- **Sparse count:** for counters that were zero at least 90% of the warm-up (restarts, OOM kills). Each interval's
+  count is judged as a Poisson draw at the learned rate: it departs when its chance is below 10^-4, and always on
+  the first occurrence. A counter that appears after warm-up starts here, so its first value is a change.
+
+Each counter also keeps a week of hourly means (168 slots, `history`). They stay on the host. They answer a
+question about a counter's recent shape, and will seed a model that replaces another.
+
+Not yet: robust level, trend (growth and a projection to a bound), shift (small lasting shifts), seasonal
+(rhythms), switching models by their own diagnostics, saving and loading state.
+
+## Tests on simulated series
+
+`tests/common/sim.rs` builds a week of minutes per series, with what should fire written first. `cargo run
+--example score` prints the table; the tests assert it.
+
+| series | what | level and sparse count |
+| --- | --- | --- |
+| flat | a week of noise around a steady level | quiet |
+| step | a 20-minute dip, then a lasting step down | 4 of 4: down, back, down, new normal |
+| first | a counter that was always zero counts one | fires at that minute |
+| burst | a rare count (twice a day) bursts to 5 in one minute | fires at the burst, not at the rare counts |
+| restart-loop | a zero counter goes to 1 a minute and stays there | fires, then new normal after 30 minutes |
+| new-event | an hourly job all week, and one login never seen before | `New` for the login only |
+| daily | a smooth daily rhythm, and an off-hours burst | catches the burst; 1 false departure in a week |
+| nightly | a 20-minute job at 02:00 every night | **fires every night**: the case for the seasonal model |
+
+The level model's memory is about 20 minutes (alpha 0.05). It follows a smooth daily rhythm, so a slow rise and
+fall is not what defeats it: a sharp, regular job is.
+
+## Replaying a recording
+
+`cargo run --example replay -- minutes.jsonl [order.json]` feeds a recording of a sensor's minutes through norm and
+prints what it signals.
