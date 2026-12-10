@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use norm::{Change, Model, Norm, Order, Signal};
+use norm::{Change, Model, Norm, Order, Season, Signal};
 
 /// Monday 2026-12-07 00:00 UTC: series start at midnight, so "day 2, 10:00" is easy to read.
 pub const START: u64 = 1_796_601_600;
@@ -325,6 +325,31 @@ pub fn nightly() -> Series {
     }
 }
 
+/// The nightly job again, with the counter on the seasonal model (a day in 5-minute slots). Day 0 is its phase I.
+/// On day 4 the job does not run; on day 5 an off-hours burst of 20 points lasts 15 minutes at 04:00.
+pub fn nightly_seasonal() -> Series {
+    let mut rng = Rng::new(8);
+    let name = "io pressure %";
+    let (missing, burst) = (at(4, 2, 0), at(5, 4, 0));
+    Series {
+        name: "nightly-hw",
+        about: "the nightly job on Holt-Winters: one night missing, one off-hours burst",
+        order: Order::default().seasonal(name, 10.0, Season { period_s: DAY, slot_s: 5 * MIN }),
+        minutes: counter_series(WEEK, |t| {
+            let minute = (t - START) % DAY / MIN;
+            let job = (120..140).contains(&minute) && !(missing..missing + 20 * MIN).contains(&t);
+            let extra = if (burst..burst + 15 * MIN).contains(&t) { 20.0 } else { 0.0 };
+            vec![Feed::Counter(name, rng.normal(if job { 40.0 } else { 2.0 } + extra, 1.0).max(0.0))]
+        }),
+        // Seven violations in nine samples: the alarm comes 6 minutes after the change at the earliest.
+        expect: vec![
+            expect(name, Kind::Down, missing + 6 * MIN, 4 * MIN),
+            expect(name, Kind::Up, burst + 6 * MIN, 4 * MIN),
+        ],
+        models: vec![(name, Model::Seasonal)],
+    }
+}
+
 pub fn all() -> Vec<Series> {
-    vec![flat(), step(), first(), burst(), restart_loop(), new_event(), daily(), nightly()]
+    vec![flat(), step(), first(), burst(), restart_loop(), new_event(), daily(), nightly(), nightly_seasonal()]
 }

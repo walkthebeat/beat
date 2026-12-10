@@ -9,12 +9,14 @@
 
 mod hourly;
 mod level;
+mod seasonal;
 mod sparse;
 
 use std::collections::{HashMap, VecDeque};
 
 use hourly::Hourly;
 use level::Level;
+use seasonal::Seasonal;
 use sparse::Sparse;
 
 /// The knobs, with spike 16's values as defaults.
@@ -40,6 +42,16 @@ pub struct Settings {
     pub floor: f64,
     /// Event keys keep this many of their last timestamps.
     pub last_n: usize,
+    /// Seasonal model (Brutlag 2000): smoothing of the level, the slope, and the seasonal coefficients and
+    /// deviations, per sample.
+    pub hw_alpha: f64,
+    pub hw_beta: f64,
+    pub hw_gamma: f64,
+    /// Seasonal model: the band is the forecast plus or minus `hw_delta` seasonal deviations (RRDtool: 2).
+    pub hw_delta: f64,
+    /// Seasonal model: a departure is `hw_threshold` violations in the last `hw_window` samples (RRDtool: 7 of 9).
+    pub hw_window: u32,
+    pub hw_threshold: u32,
 }
 
 impl Default for Settings {
@@ -55,6 +67,12 @@ impl Default for Settings {
             horizon: 7 * 24 * 60,
             floor: 3.0,
             last_n: 8,
+            hw_alpha: 0.05,
+            hw_beta: 0.0005,
+            hw_gamma: 0.1,
+            hw_delta: 2.0,
+            hw_window: 9,
+            hw_threshold: 7,
         }
     }
 }
@@ -67,6 +85,15 @@ pub struct CounterSpec {
     /// Whether a lasting departure may become the new normal on the sensor. Without it, only an acknowledgement
     /// moves the baseline.
     pub adopt: bool,
+    /// The counter's rhythm, when the order names one: it then uses the seasonal model.
+    pub season: Option<Season>,
+}
+
+/// A rhythm: its period, and the width of the slots it is learned in (a day in 5-minute slots is 288 slots).
+#[derive(Clone, Copy, Debug)]
+pub struct Season {
+    pub period_s: u64,
+    pub slot_s: u64,
 }
 
 /// The shape norm is told to keep: settings, and what it knows about named counters. Counters and event keys it
@@ -79,12 +106,17 @@ pub struct Order {
 
 impl Order {
     pub fn counter(mut self, name: &str, floor: f64, adopt: bool) -> Self {
-        self.counters.insert(name.to_string(), CounterSpec { floor, adopt });
+        self.counters.insert(name.to_string(), CounterSpec { floor, adopt, season: None });
+        self
+    }
+
+    pub fn seasonal(mut self, name: &str, floor: f64, season: Season) -> Self {
+        self.counters.insert(name.to_string(), CounterSpec { floor, adopt: true, season: Some(season) });
         self
     }
 
     fn spec(&self, name: &str) -> CounterSpec {
-        self.counters.get(name).cloned().unwrap_or(CounterSpec { floor: self.settings.floor, adopt: true })
+        self.counters.get(name).cloned().unwrap_or(CounterSpec { floor: self.settings.floor, adopt: true, season: None })
     }
 }
 
@@ -95,6 +127,8 @@ pub enum Model {
     Level,
     /// The rate of a rare thing, judged as a Poisson count.
     Sparse,
+    /// Holt-Winters with seasonal deviations and a failure window (Brutlag).
+    Seasonal,
 }
 
 /// One change, for the centre.
@@ -133,6 +167,7 @@ enum State {
     Warming(Warm),
     Level(Level),
     Sparse(Sparse),
+    Seasonal(Seasonal),
 }
 
 /// Statistics over the warm-up samples, enough to choose and seed a model.
@@ -148,8 +183,13 @@ struct Warm {
 impl Counter {
     /// A counter that starts with the rest learns first. One born later (`late`) starts as a sparse count of
     /// something never seen: its first occurrence is itself a change (spike 16 missed exactly that).
-    fn new(late: bool, s: &Settings) -> Self {
-        let state = if late { State::Sparse(Sparse::unseen(s)) } else { State::Warming(Warm::default()) };
+    /// A counter the order gives a rhythm learns it for one period instead (its own phase I).
+    fn new(late: bool, spec: &CounterSpec, s: &Settings) -> Self {
+        let state = match spec.season {
+            Some(season) => State::Seasonal(Seasonal::new(season)),
+            None if late => State::Sparse(Sparse::unseen(s)),
+            None => State::Warming(Warm::default()),
+        };
         Counter { state, hourly: Hourly::new() }
     }
 
@@ -158,6 +198,7 @@ impl Counter {
         match &mut self.state {
             State::Level(m) => m.observe(t, x, spec, s),
             State::Sparse(m) => m.observe(t, x, spec, s),
+            State::Seasonal(m) => m.observe(t, x, spec, s),
             State::Warming(w) => {
                 w.n += 1;
                 let d = x - w.mean;
@@ -188,6 +229,7 @@ impl Counter {
             State::Warming(_) => None,
             State::Level(_) => Some(Model::Level),
             State::Sparse(_) => Some(Model::Sparse),
+            State::Seasonal(_) => Some(Model::Seasonal),
         }
     }
 }
@@ -225,7 +267,10 @@ impl Norm {
         let late = self.late(t);
         let s = &self.order.settings;
         let spec = self.order.spec(name);
-        let c = self.counters.entry(name.to_string()).or_insert_with(|| Counter::new(late, s));
+        if !self.counters.contains_key(name) {
+            self.counters.insert(name.to_string(), Counter::new(late, &spec, s));
+        }
+        let c = self.counters.get_mut(name).expect("inserted above");
         c.observe(t, x, &spec, s).map(|change| Signal { t, what: name.to_string(), change })
     }
 
@@ -233,12 +278,14 @@ impl Norm {
     pub fn event(&mut self, t: u64, key: &str) -> Option<Signal> {
         let late = self.late(t);
         let s = &self.order.settings;
-        let mut new = false;
-        let e = self.events.entry(key.to_string()).or_insert_with(|| {
-            new = true;
+        let new = !self.events.contains_key(key);
+        if new {
             // The rate learns from the start: the key's first occurrence is reported as New, not as a rate change.
-            Event { last: VecDeque::with_capacity(s.last_n), count: 0, pending: 0.0, rate: Counter::new(false, s) }
-        });
+            let spec = self.order.spec(&format!("rate {key}"));
+            let rate = Counter::new(false, &spec, s);
+            self.events.insert(key.to_string(), Event { last: VecDeque::with_capacity(s.last_n), count: 0, pending: 0.0, rate });
+        }
+        let e = self.events.get_mut(key).expect("inserted above");
         if e.last.len() == s.last_n {
             e.last.pop_front();
         }

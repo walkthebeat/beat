@@ -32,12 +32,18 @@ Each counter starts by learning for `warmup` samples, then gets a model. Both ar
 - **Sparse count:** for counters that were zero at least 90% of the warm-up (restarts, OOM kills). Each interval's
   count is judged as a Poisson draw at the learned rate: it departs when its chance is below 10^-4, and always on
   the first occurrence. A counter that appears after warm-up starts here, so its first value is a change.
+- **Seasonal,** when the order gives the counter a rhythm (a period and a slot width): Holt-Winters with a seasonal
+  deviation per slot and a failure window, as Brutlag (2000) describes and RRDtool implements. The band is the
+  forecast plus or minus 2 seasonal deviations; a departure is 7 violations in the last 9 samples. The model learns
+  from each sample clipped to the band (robust Holt-Winters, Gelper, Fried & Croux 2010), so the samples before an
+  alarm cannot drag it. Phase I is the first period.
 
 Each counter also keeps a week of hourly means (168 slots, `history`). They stay on the host. They answer a
 question about a counter's recent shape, and will seed a model that replaces another.
 
-Not yet: robust level, trend (growth and a projection to a bound), shift (small lasting shifts), seasonal
-(rhythms), switching models by their own diagnostics, saving and loading state.
+Not yet: robust level, trend (growth and a projection to a bound), shift (CUSUM, for small lasting shifts), the
+Poisson CUSUM for a rise in a rare rate, switching models by their own diagnostics, RRD-style archives, saving and
+loading state.
 
 ## Tests on simulated series
 
@@ -54,9 +60,17 @@ Not yet: robust level, trend (growth and a projection to a bound), shift (small 
 | new-event | an hourly job all week, and one login never seen before | `New` for the login only |
 | daily | a smooth daily rhythm, and an off-hours burst | catches the burst; 1 false departure in a week |
 | nightly | a 20-minute job at 02:00 every night | **fires every night**: the case for the seasonal model |
+| nightly-hw | the same job on the seasonal model; one night missing, one off-hours burst | quiet every other night; Down on the missing night, Up on the burst |
 
 The level model's memory is about 20 minutes (alpha 0.05). It follows a smooth daily rhythm, so a slow rise and
 fall is not what defeats it: a sharp, regular job is.
+
+## False alarms and detection delay
+
+`cargo run --release --example arl` scores each model the way change detection is scored in the literature:
+**ARL₀**, the average number of samples between false alarms on a healthy series, and **detection delay** after a
+step of a given size. Each is printed next to the theoretical value for the textbook chart with known parameters.
+At one sample a minute, ARL₀ = 10,080 is one false alarm per counter per week. About 25 seconds.
 
 ## Replaying a recording
 

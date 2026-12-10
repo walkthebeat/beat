@@ -55,3 +55,8 @@ fn nightly_job_defeats_the_level_model() {
     let score = sim::run(&sim::nightly());
     assert!(score.false_.len() >= 12, "level fired only {} times on a nightly job", score.false_.len());
 }
+
+#[test]
+fn nightly_job_on_holt_winters_is_quiet_and_catches_a_missing_night() {
+    check(sim::nightly_seasonal());
+}
