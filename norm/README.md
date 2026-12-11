@@ -83,6 +83,8 @@ source → key → measure → model → trigger → report
 
 - **key:** the source's fields that split observations into series (`level`, `path`, `unit`).
 - **measure:** `count`, `value`, `ratio` (the share matching some fields: the error ratio), `first_seen`, `each`.
+  A ratio is judged as a p-chart with exact binomial limits: the chance of that many matches out of that many
+  observations, so 1 error in 15 requests at night is not a 7% spike.
 - **model:** `auto`, `level`, `sparse`, `seasonal`.
 - **trigger:** `new`, `always`, `departure` (k, floor, adopt), `above`, `below`.
 

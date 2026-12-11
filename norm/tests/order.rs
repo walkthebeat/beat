@@ -12,7 +12,9 @@ const ORDER: &str = r#"{
      "trigger": {"departure": {"k": 4, "floor": 5}}},
     {"id": "errors", "source": "app-log", "measure": {"ratio": {"level": "ERROR"}}, "model": "level",
      "trigger": {"above": 0.2}},
-    {"id": "fds", "source": "fds", "measure": "value", "trigger": {"above": 900}}
+    {"id": "fds", "source": "fds", "measure": "value", "trigger": {"above": 900}},
+    {"id": "oom", "source": "kernel", "key": ["unit"], "measure": "count", "model": "sparse",
+     "trigger": {"departure": {}}}
   ]
 }"#;
 
@@ -53,6 +55,9 @@ fn each_trigger_reports_its_own_change() {
                 }
             }
             v.push(obs(t, "fds", &[], Some(if m >= 150 { 950.0 } else { 300.0 })));
+            if m == 170 {
+                v.push(obs(t, "kernel", &[("unit", "app.service")], None));
+            }
             v
         },
         200,
@@ -71,6 +76,8 @@ fn each_trigger_reports_its_own_change() {
         "113 levels departure back",
         "113 errors above back",
         "150 fds above crossed",
+        "170 oom departure up", // the first kill, long after the order started
+        "171 oom departure back",
     ];
     for w in want {
         assert!(got.iter().any(|g| g == w), "missing {w:?} in {got:#?}");

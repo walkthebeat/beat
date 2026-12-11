@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::proportion::Proportion;
 use crate::{Change, CounterSpec, Model, Norm, Season, Shape};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +164,8 @@ pub struct Engine {
 struct Wire {
     /// The series layer, for tripwires with a model.
     norm: Option<Norm>,
+    /// Ratios: a p-chart per key, with the tripwire's shape.
+    ratios: Option<(Shape, HashMap<String, Proportion>)>,
     keys: HashMap<String, Key>,
     seen: HashSet<String>,
     overflowed: bool,
@@ -257,11 +260,15 @@ impl Engine {
     pub fn interval(&mut self, t: u64) -> Vec<Report> {
         let mut out = Vec::new();
         for (tw, wire) in self.order.tripwires.iter().zip(&mut self.wires) {
+            if let (Some(norm), Some(start)) = (&mut wire.norm, self.start) {
+                norm.begin(start);
+            }
             let mut names: Vec<&String> = wire.keys.keys().collect();
             names.sort();
             let names: Vec<String> = names.into_iter().cloned().collect();
             for name in names {
                 let k = wire.keys.get_mut(&name).expect("listed above");
+                let (matched, total) = (k.matched, k.n);
                 let x = match &tw.measure {
                     Measure::Count => Some(k.count),
                     Measure::Value | Measure::Ratio(_) if k.n == 0.0 => None,
@@ -279,8 +286,17 @@ impl Engine {
                 };
                 (k.count, k.sum, k.n, k.matched) = (0.0, 0.0, 0.0, 0.0);
                 let Some(x) = x else { continue };
-                if let Some(norm) = &mut wire.norm {
-                    let sig = norm.counter(t, &name, x).filter(|_| tw.trigger.departure.is_some());
+                let sig = match (&mut wire.norm, &mut wire.ratios) {
+                    (_, Some((shape, ratios))) => {
+                        let p = ratios.entry(name.clone()).or_insert_with(Proportion::new);
+                        let change = p.observe(t, matched, total, &shape.default, &shape.settings);
+                        change.map(|change| crate::Signal { t, what: name.clone(), change })
+                    }
+                    (Some(norm), None) => norm.counter(t, &name, x),
+                    (None, None) => None,
+                };
+                {
+                    let sig = sig.filter(|_| tw.trigger.departure.is_some());
                     if let Some(sig) = sig {
                         let (change, by, score, model) = match sig.change {
                             Change::Up { by, score, model, .. } => ("up", by, Some(score), Some(model)),
@@ -319,7 +335,7 @@ impl Wire {
     fn new(tw: &Tripwire, settings: &OrderSettings) -> Self {
         let modelled = matches!(tw.measure, Measure::Count | Measure::Value | Measure::Ratio(_))
             && (tw.trigger.departure.is_some() || tw.model != ModelSpec::Auto);
-        let norm = modelled.then(|| {
+        let shape = modelled.then(|| {
             let dep = tw.trigger.departure.clone().unwrap_or(Departure { k: default_k(), floor: 0.0, adopt: true });
             let mut shape = Shape::default();
             shape.settings.k = dep.k;
@@ -332,9 +348,13 @@ impl Wire {
                 ModelSpec::Seasonal(s) => (None, Some(*s)),
             };
             shape.default = CounterSpec { floor: dep.floor, adopt: dep.adopt, season, model };
-            Norm::new(shape)
+            shape
         });
-        Wire { norm, keys: HashMap::new(), seen: HashSet::new(), overflowed: false }
+        let (norm, ratios) = match (shape, &tw.measure) {
+            (Some(shape), Measure::Ratio(_)) => (None, Some((shape, HashMap::new()))),
+            (shape, _) => (shape.map(Norm::new), None),
+        };
+        Wire { norm, ratios, keys: HashMap::new(), seen: HashSet::new(), overflowed: false }
     }
 }
 

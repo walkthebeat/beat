@@ -10,6 +10,7 @@
 mod hourly;
 mod level;
 mod order;
+mod proportion;
 mod seasonal;
 mod sparse;
 
@@ -268,6 +269,12 @@ pub struct Norm {
 impl Norm {
     pub fn new(shape: Shape) -> Self {
         Norm { shape, start: None, counters: HashMap::new(), events: HashMap::new() }
+    }
+
+    /// Sets when observation started, if it has not started yet: a series first seen long after this is born late
+    /// (its first occurrence is a change), even if it is the first series this norm sees.
+    pub fn begin(&mut self, t: u64) {
+        self.start.get_or_insert(t);
     }
 
     /// Whether `t` is past norm's own warm-up: before it, everything is being learned and nothing is new.
