@@ -9,10 +9,13 @@
 
 mod hourly;
 mod level;
+mod order;
 mod seasonal;
 mod sparse;
 
 use std::collections::{HashMap, VecDeque};
+
+pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Report, Trigger, Tripwire};
 
 use hourly::Hourly;
 use level::Level;
@@ -38,8 +41,6 @@ pub struct Settings {
     pub sparse_share: f64,
     /// Sparse-count model: the rate is the mean of at most this many intervals (a week of minutes).
     pub horizon: u32,
-    /// The floor of counters the order does not name: departures smaller than this are not reported.
-    pub floor: f64,
     /// Event keys keep this many of their last timestamps.
     pub last_n: usize,
     /// Seasonal model (Brutlag 2000): smoothing of the level, the slope, and the seasonal coefficients and
@@ -65,7 +66,6 @@ impl Default for Settings {
             sparse_score: 4.0,
             sparse_share: 0.9,
             horizon: 7 * 24 * 60,
-            floor: 3.0,
             last_n: 8,
             hw_alpha: 0.05,
             hw_beta: 0.0005,
@@ -87,41 +87,52 @@ pub struct CounterSpec {
     pub adopt: bool,
     /// The counter's rhythm, when the order names one: it then uses the seasonal model.
     pub season: Option<Season>,
+    /// The model the order fixes for the counter; None lets warm-up choose between level and sparse count.
+    pub model: Option<Model>,
+}
+
+impl Default for CounterSpec {
+    fn default() -> Self {
+        CounterSpec { floor: 3.0, adopt: true, season: None, model: None }
+    }
 }
 
 /// A rhythm: its period, and the width of the slots it is learned in (a day in 5-minute slots is 288 slots).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Season {
     pub period_s: u64,
     pub slot_s: u64,
 }
 
-/// The shape norm is told to keep: settings, and what it knows about named counters. Counters and event keys it
-/// is not told about get the defaults.
+/// The shape of the statistics norm keeps for a set of series: settings, a spec for named series, and the spec
+/// of every other series. An order's tripwire becomes one shape (order.rs).
 #[derive(Clone, Debug, Default)]
-pub struct Order {
+pub struct Shape {
     pub settings: Settings,
     pub counters: HashMap<String, CounterSpec>,
+    pub default: CounterSpec,
 }
 
-impl Order {
+impl Shape {
     pub fn counter(mut self, name: &str, floor: f64, adopt: bool) -> Self {
-        self.counters.insert(name.to_string(), CounterSpec { floor, adopt, season: None });
+        self.counters.insert(name.to_string(), CounterSpec { floor, adopt, ..CounterSpec::default() });
         self
     }
 
     pub fn seasonal(mut self, name: &str, floor: f64, season: Season) -> Self {
-        self.counters.insert(name.to_string(), CounterSpec { floor, adopt: true, season: Some(season) });
+        let spec = CounterSpec { floor, season: Some(season), ..CounterSpec::default() };
+        self.counters.insert(name.to_string(), spec);
         self
     }
 
     fn spec(&self, name: &str) -> CounterSpec {
-        self.counters.get(name).cloned().unwrap_or(CounterSpec { floor: self.settings.floor, adopt: true, season: None })
+        self.counters.get(name).cloned().unwrap_or_else(|| self.default.clone())
     }
 }
 
 /// The model describing a counter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Model {
     /// A moving mean and variance.
     Level,
@@ -187,7 +198,7 @@ impl Counter {
     fn new(late: bool, spec: &CounterSpec, s: &Settings) -> Self {
         let state = match spec.season {
             Some(season) => State::Seasonal(Seasonal::new(season)),
-            None if late => State::Sparse(Sparse::unseen(s)),
+            None if late && spec.model != Some(Model::Level) => State::Sparse(Sparse::unseen(s)),
             None => State::Warming(Warm::default()),
         };
         Counter { state, hourly: Hourly::new() }
@@ -210,7 +221,11 @@ impl Counter {
                     return None;
                 }
                 let share = w.zeros as f64 / w.n as f64;
-                let (state, model, why) = if !w.fractional && share >= s.sparse_share {
+                let sparse = match spec.model {
+                    Some(m) => m == Model::Sparse,
+                    None => !w.fractional && share >= s.sparse_share,
+                };
+                let (state, model, why) = if sparse {
                     let why = format!("{} samples, {:.0}% zero", w.n, share * 100.0);
                     (State::Sparse(Sparse::from_warmup(w.n, w.mean, w.zeros < w.n)), Model::Sparse, why)
                 } else {
@@ -244,29 +259,29 @@ struct Event {
 
 /// What norm knows: one per sensor.
 pub struct Norm {
-    order: Order,
+    shape: Shape,
     start: Option<u64>,
     counters: HashMap<String, Counter>,
     events: HashMap<String, Event>,
 }
 
 impl Norm {
-    pub fn new(order: Order) -> Self {
-        Norm { order, start: None, counters: HashMap::new(), events: HashMap::new() }
+    pub fn new(shape: Shape) -> Self {
+        Norm { shape, start: None, counters: HashMap::new(), events: HashMap::new() }
     }
 
     /// Whether `t` is past norm's own warm-up: before it, everything is being learned and nothing is new.
     fn late(&mut self, t: u64) -> bool {
         let start = *self.start.get_or_insert(t);
-        let s = &self.order.settings;
+        let s = &self.shape.settings;
         t.saturating_sub(start) >= s.warmup as u64 * s.interval_s
     }
 
     /// One sample of a counter, once per interval.
     pub fn counter(&mut self, t: u64, name: &str, x: f64) -> Option<Signal> {
         let late = self.late(t);
-        let s = &self.order.settings;
-        let spec = self.order.spec(name);
+        let s = &self.shape.settings;
+        let spec = self.shape.spec(name);
         if !self.counters.contains_key(name) {
             self.counters.insert(name.to_string(), Counter::new(late, &spec, s));
         }
@@ -277,11 +292,11 @@ impl Norm {
     /// One occurrence of an event. Its count in the interval goes to its rate counter when the interval closes.
     pub fn event(&mut self, t: u64, key: &str) -> Option<Signal> {
         let late = self.late(t);
-        let s = &self.order.settings;
+        let s = &self.shape.settings;
         let new = !self.events.contains_key(key);
         if new {
             // The rate learns from the start: the key's first occurrence is reported as New, not as a rate change.
-            let spec = self.order.spec(&format!("rate {key}"));
+            let spec = self.shape.spec(&format!("rate {key}"));
             let rate = Counter::new(false, &spec, s);
             self.events.insert(key.to_string(), Event { last: VecDeque::with_capacity(s.last_n), count: 0, pending: 0.0, rate });
         }
@@ -297,11 +312,11 @@ impl Norm {
 
     /// Closes the interval ending at `t`: each event key's count goes through its rate counter.
     pub fn interval(&mut self, t: u64) -> Vec<Signal> {
-        let s = &self.order.settings;
+        let s = &self.shape.settings;
         let mut out = Vec::new();
         for (key, e) in &mut self.events {
             let name = format!("rate {key}");
-            let spec = self.order.spec(&name);
+            let spec = self.shape.spec(&name);
             if let Some(change) = e.rate.observe(t, e.pending, &spec, s) {
                 out.push(Signal { t, what: name, change });
             }

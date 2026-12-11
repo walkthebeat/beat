@@ -9,7 +9,9 @@ description = "Learns what normal looks like for each counter and event the sens
 name = "norm"
 
 [dependencies]
-# None: norm is pure computation. Observations come in with their time, signals go out; no I/O, no clock.
+# Only to read orders and write reports. norm is pure computation: observations come in with their time, reports go
+# out; no I/O, no clock.
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-serde_json = "1"  # examples/replay.rs reads a recording of a sensor's minutes
+serde_json = "1"  # examples/run.rs reads an order and observations as JSON

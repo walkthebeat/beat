@@ -72,7 +72,20 @@ fall is not what defeats it: a sharp, regular job is.
 step of a given size. Each is printed next to the theoretical value for the textbook chart with known parameters.
 At one sample a minute, ARL₀ = 10,080 is one false alarm per counter per week. About 25 seconds.
 
-## Replaying a recording
+## Orders
 
-`cargo run --example replay -- minutes.jsonl [order.json]` feeds a recording of a sensor's minutes through norm and
-prints what it signals.
+An order is the sensor's instructions as data: a list of tripwires, each the same pipeline with every stage from a
+closed list (`src/order.rs`):
+
+```
+source → key → measure → model → trigger → report
+```
+
+- **key:** the source's fields that split observations into series (`level`, `path`, `unit`).
+- **measure:** `count`, `value`, `ratio` (the share matching some fields: the error ratio), `first_seen`, `each`.
+- **model:** `auto`, `level`, `sparse`, `seasonal`.
+- **trigger:** `new`, `always`, `departure` (k, floor, adopt), `above`, `below`.
+
+A report says where (tripwire and key), when, which trigger and by how much. Whether it matters is decided by
+whoever receives it. `cargo run --release --example run -- order.json observations.jsonl` prints the reports of an
+order over recorded or simulated observations.

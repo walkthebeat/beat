@@ -11,7 +11,7 @@
 #[path = "../tests/common/sim.rs"]
 mod sim;
 
-use norm::{Change, Norm, Order, Season};
+use norm::{Change, Norm, Shape, Season};
 use sim::{Rng, DAY, MIN, START};
 
 const WEEK: f64 = 10_080.0;
@@ -68,7 +68,7 @@ fn normal_upper(x: f64) -> f64 {
 }
 
 /// Runs one counter through norm for `n` samples of `gen` and counts alarms after the model's own warm-up.
-fn count_alarms(order: Order, n: u64, mut gen: impl FnMut(u64) -> f64) -> u64 {
+fn count_alarms(order: Shape, n: u64, mut gen: impl FnMut(u64) -> f64) -> u64 {
     let mut norm = Norm::new(order);
     (0..n)
         .filter(|&i| {
@@ -85,7 +85,7 @@ fn delays(
     reps: u64,
     before: u64,
     after: u64,
-    order: &Order,
+    order: &Shape,
     seed: u64,
     mut gen: impl FnMut(&mut Rng, u64, bool) -> f64,
 ) -> (Vec<u64>, u64) {
@@ -140,8 +140,8 @@ fn per_week(n: u64, alarms: u64) -> String {
     format!("{:.3}", alarms as f64 / n as f64 * WEEK)
 }
 
-fn level(alpha: f64, k: f64) -> Order {
-    let mut o = Order::default().counter(NAME, 0.0, true);
+fn level(alpha: f64, k: f64) -> Shape {
+    let mut o = Shape::default().counter(NAME, 0.0, true);
     (o.settings.alpha, o.settings.k) = (alpha, k);
     o
 }
@@ -195,7 +195,7 @@ fn main() {
         let theory = 1.0 / tail(x);
         let n = 20 * WEEK as u64;
         let mut rng = Rng::new(12);
-        let alarms = count_alarms(Order::default(), n, |_| rng.poisson(rate));
+        let alarms = count_alarms(Shape::default(), n, |_| rng.poisson(rate));
         println!("| {label} | {theory:.0} (x = {x}) | {} | {} |", arl(n, alarms), per_week(n, alarms));
     }
 
@@ -203,7 +203,7 @@ fn main() {
     println!("| new rate | within an hour | in a day | of | median delay within the hour |");
     println!("| --- | --- | --- | --- | --- |");
     for (label, rate) in [("x10 (1/72)", 1.0 / 72.0), ("x100 (1/7.2)", 1.0 / 7.2), ("x720 (1)", 1.0)] {
-        let (d, used) = delays(200, 2 * 1440, 1440, &Order::default(), 22, |rng, _, changed| {
+        let (d, used) = delays(200, 2 * 1440, 1440, &Shape::default(), 22, |rng, _, changed| {
             rng.poisson(if changed { rate } else { 1.0 / 720.0 })
         });
         println!("| {label} | {} |", detection(&d, used));
@@ -212,7 +212,7 @@ fn main() {
     println!("\n## Seasonal: robust Holt-Winters, band of 2 seasonal deviations, 7 of 9, floor 0\n");
     println!("Healthy series: the nightly job (20 minutes at 02:00, 40 against 2), noise sd 1, 20 weeks after phase I.");
     println!("Approximate theory: a violation is |Z| > 1.6 (2 x 0.8 sd), p = 0.11; P(7 or more of 9) per sample.\n");
-    let seasonal = |floor: f64| Order::default().seasonal(NAME, floor, Season { period_s: DAY, slot_s: 5 * MIN });
+    let seasonal = |floor: f64| Shape::default().seasonal(NAME, floor, Season { period_s: DAY, slot_s: 5 * MIN });
     let nightly = |t: u64| ((t - START) % DAY / MIN >= 120 && (t - START) % DAY / MIN < 140) as u8 as f64 * 38.0 + 2.0;
     let p = normal_two_sided(1.6);
     let binom = |n: u64, j: u64| (0..j).fold(1.0, |a, i| a * (n - i) as f64 / (i + 1) as f64);

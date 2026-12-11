@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use norm::{Change, Model, Norm, Order, Season, Signal};
+use norm::{Change, Model, Norm, Shape, Season, Signal};
 
 /// Monday 2026-12-07 00:00 UTC: series start at midnight, so "day 2, 10:00" is easy to read.
 pub const START: u64 = 1_796_601_600;
@@ -80,7 +80,7 @@ pub struct Series {
     pub name: &'static str,
     /// What it shows, in one line.
     pub about: &'static str,
-    pub order: Order,
+    pub order: Shape,
     pub minutes: Vec<Vec<Feed>>,
     pub expect: Vec<Expect>,
     /// The model each named counter should end on.
@@ -182,7 +182,7 @@ pub fn flat() -> Series {
     Series {
         name: "flat",
         about: "a week of noise around a steady level",
-        order: Order::default().counter("cpu busy %", 15.0, true),
+        order: Shape::default().counter("cpu busy %", 15.0, true),
         minutes: counter_series(WEEK, |_| vec![Feed::Counter("cpu busy %", rng.normal(30.0, 3.0).max(0.0))]),
         expect: vec![],
         models: vec![("cpu busy %", Model::Level)],
@@ -197,7 +197,7 @@ pub fn step() -> Series {
     Series {
         name: "step",
         about: "a 20-minute dip, then a lasting step down",
-        order: Order::default().counter(name, 10.0, true),
+        order: Shape::default().counter(name, 10.0, true),
         minutes: counter_series(WEEK, |t| {
             let shift = if (dip..dip_end).contains(&t) { -25.0 } else if t >= step { -15.0 } else { 0.0 };
             vec![Feed::Counter(name, rng.normal(70.0 + shift, 1.0))]
@@ -219,7 +219,7 @@ pub fn first() -> Series {
     Series {
         name: "first",
         about: "a counter that was always zero counts one",
-        order: Order::default(),
+        order: Shape::default(),
         minutes: counter_series(WEEK, |t| vec![Feed::Counter(name, (t == when) as u8 as f64)]),
         expect: vec![expect(name, Kind::Up, when, 0), expect(name, Kind::Back, when + MIN, 0)],
         models: vec![(name, Model::Sparse)],
@@ -234,7 +234,7 @@ pub fn burst() -> Series {
     Series {
         name: "burst",
         about: "a rare count (twice a day) bursts to 5 in one minute",
-        order: Order::default(),
+        order: Shape::default(),
         minutes: counter_series(WEEK, |t| {
             let x = if t == when { 5.0 } else if t == START + 3 * MIN { 1.0 } else { rng.poisson(1.0 / 720.0) };
             vec![Feed::Counter(name, x)]
@@ -251,7 +251,7 @@ pub fn restart_loop() -> Series {
     Series {
         name: "restart-loop",
         about: "a zero counter goes to 1 a minute and stays there",
-        order: Order::default(),
+        order: Shape::default(),
         minutes: counter_series(WEEK, |t| vec![Feed::Counter(name, (t >= from) as u8 as f64)]),
         expect: vec![expect(name, Kind::Up, from, 0), expect(name, Kind::NewNormal, from + 30 * MIN, 2 * MIN)],
         models: vec![(name, Model::Sparse)],
@@ -264,7 +264,7 @@ pub fn new_event() -> Series {
     Series {
         name: "new-event",
         about: "an hourly job all week, and one login never seen before",
-        order: Order::default(),
+        order: Shape::default(),
         minutes: counter_series(WEEK, |t| {
             let mut feed = Vec::new();
             if (t - START) % HOUR == 0 {
@@ -290,7 +290,7 @@ pub fn daily() -> Series {
     Series {
         name: "daily",
         about: "a smooth daily rhythm, and an off-hours burst",
-        order: Order::default().counter(name, 20.0, true),
+        order: Shape::default().counter(name, 20.0, true),
         minutes: counter_series(WEEK, |t| {
             let hour = ((t - START) % DAY) as f64 / HOUR as f64;
             let weekend = (t - START) / DAY >= 5;
@@ -314,7 +314,7 @@ pub fn nightly() -> Series {
     Series {
         name: "nightly",
         about: "a 20-minute job at 02:00 every night (level is expected to fail)",
-        order: Order::default().counter(name, 10.0, true),
+        order: Shape::default().counter(name, 10.0, true),
         minutes: counter_series(WEEK, |t| {
             let minute = (t - START) % DAY / MIN;
             let job = (120..140).contains(&minute);
@@ -334,7 +334,7 @@ pub fn nightly_seasonal() -> Series {
     Series {
         name: "nightly-hw",
         about: "the nightly job on Holt-Winters: one night missing, one off-hours burst",
-        order: Order::default().seasonal(name, 10.0, Season { period_s: DAY, slot_s: 5 * MIN }),
+        order: Shape::default().seasonal(name, 10.0, Season { period_s: DAY, slot_s: 5 * MIN }),
         minutes: counter_series(WEEK, |t| {
             let minute = (t - START) % DAY / MIN;
             let job = (120..140).contains(&minute) && !(missing..missing + 20 * MIN).contains(&t);
