@@ -12,6 +12,8 @@
 //!                               asks the service to admit this sensor; waits for a member's approval (enroll.rs)
 //!   beat-sensor configure --api URL --org-root NAME=KEY... [--name NAME] [--bus URL] [--no-enroll]
 //!                               points it at a service and the org it obeys, restarts it, enrols it (configure.rs)
+//!   beat-sensor watch --order FILE [--journalctl PATH] [--bpf-tools DIR] [--observations FILE]
+//!                               runs standing orders on this host's sources and prints the hits (watch.rs)
 //!
 //! Connects *out* to NATS; nothing listens on the host. Subscribes to beat.ask.all and beat.ask.host.<name>, runs
 //! each question a member of the org signed (its credential signed by a root this sensor pins, docs/security.md H16)
@@ -57,6 +59,7 @@ mod landlock;
 mod runner;
 mod seal;
 mod wire;
+mod watch;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -677,6 +680,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if argv.first().map(String::as_str) == Some("configure") {
         return tokio::task::block_in_place(|| configure::run(&argv[1..], &VERSION));
+    }
+    if argv.first().map(String::as_str) == Some("watch") {
+        return watch::run(&argv[1..]).await;
     }
     let cfg = Arc::new(parse(&argv)?);
     if let Some(dir) = &cfg.runner.kube {
