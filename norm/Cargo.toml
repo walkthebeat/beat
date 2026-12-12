@@ -1,0 +1,17 @@
+[package]
+name = "beat-norm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Learns what normal looks like for each counter and event the sensor watches, and says when something departs from it"
+
+[lib]
+name = "norm"
+
+[dependencies]
+# Only to read orders and write reports. norm is pure computation: observations come in with their time, reports go
+# out; no I/O, no clock.
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"  # examples/run.rs reads an order and observations as JSON

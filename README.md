@@ -12,7 +12,8 @@ beat lets an agent, or a person, ask questions of Linux hosts: small, read-only 
 sandbox on each host and return records. This repository is the open part of beat:
 
 - **the sensor** (`sensor/`, `probe/`, `wasm/`): the daemon on each host, the Starlark runtime and its built-ins,
-  the WASM tools they run;
+  the WASM tools they run, and `norm/`, which will learn what is normal on the host and say when something departs
+  from it (not linked into the sensor yet);
 - **the client** (`src/beat/`): `beat` and `beat-mcp` (for Claude), which sign the questions you ask;
 - **the protocol** between them, and the packaging (`packaging/`).
 
