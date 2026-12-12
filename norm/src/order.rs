@@ -1,9 +1,9 @@
-//! Tripwire orders: the sensor's instructions as data, and the engine that runs one over observations.
+//! Standing orders: the sensor's instructions as data, and the engine that runs one over observations.
 //!
-//! An order is a list of tripwires. Each is the same pipeline, every stage from a closed list:
-//! source → key → measure → model → trigger → report. Collection (the source) is the sensor's; the engine gets
-//! observations already tagged with their source's name. A report says "something happened that I am not sure
-//! of": where, when, by how much. Whether it matters is decided in the centre, never here.
+//! An order is a list of watchpoints. Each is the same pipeline, every stage from a closed list:
+//! source → key → measure → model → trigger → hit. Collection (the source) is the sensor's; the engine gets
+//! observations already tagged with their source's name. A hit says "something happened that I am not sure
+//! of": where, when, by how much. Whether it matters is decided by dispatch, never here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -17,7 +17,7 @@ pub struct Order {
     pub version: u64,
     #[serde(default)]
     pub settings: OrderSettings,
-    pub tripwires: Vec<Tripwire>,
+    pub watchpoints: Vec<Watchpoint>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,7 +27,7 @@ pub struct OrderSettings {
     pub interval_s: u64,
     /// Nothing is new, and no model departs, before this long after the first observation.
     pub learn_s: u64,
-    /// Keys per tripwire; more share the key `*other*`, reported once.
+    /// Keys per watchpoint; more share the key `*other*`, sent once.
     pub max_keys: usize,
 }
 
@@ -38,7 +38,7 @@ impl Default for OrderSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Tripwire {
+pub struct Watchpoint {
     pub id: String,
     /// The name of a source in the order; the sensor tags each observation with it.
     pub source: String,
@@ -125,16 +125,16 @@ pub struct Observation {
     /// How many occurrences this observation stands for (a recording may carry counts); 1 by default.
     #[serde(default)]
     pub count: Option<f64>,
-    /// Caused by the sensor itself: dropped before any tripwire.
+    /// Caused by the sensor itself: dropped before any watchpoint.
     #[serde(default)]
     pub own: bool,
 }
 
 /// What leaves the host: where, when, which trigger, by how much. Never a value read from a file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Report {
+pub struct Hit {
     pub order: u64,
-    pub tripwire: String,
+    pub watchpoint: String,
     pub key: BTreeMap<String, String>,
     pub t: u64,
     /// `new`, `always`, `departure`, `above`, `below`, or `overflow` (more keys than the order allows).
@@ -162,9 +162,9 @@ pub struct Engine {
 }
 
 struct Wire {
-    /// The series layer, for tripwires with a model.
+    /// The series layer, for watchpoints with a model.
     norm: Option<Norm>,
-    /// Ratios: a p-chart per key, with the tripwire's shape.
+    /// Ratios: a p-chart per key, with the watchpoint's shape.
     ratios: Option<(Shape, HashMap<String, Proportion>)>,
     keys: HashMap<String, Key>,
     seen: HashSet<String>,
@@ -187,7 +187,7 @@ const OTHER: &str = "*other*";
 
 impl Engine {
     pub fn new(order: Order) -> Self {
-        let wires = order.tripwires.iter().map(|tw| Wire::new(tw, &order.settings)).collect();
+        let wires = order.watchpoints.iter().map(|wp| Wire::new(wp, &order.settings)).collect();
         Engine { order, start: None, wires }
     }
 
@@ -195,19 +195,19 @@ impl Engine {
         &self.order
     }
 
-    /// One observation; `new` reports come at once, the rest when the interval closes.
-    pub fn observe(&mut self, obs: &Observation) -> Vec<Report> {
+    /// One observation; `new` hits come at once, the rest when the interval closes.
+    pub fn observe(&mut self, obs: &Observation) -> Vec<Hit> {
         if obs.own {
             return Vec::new();
         }
         let start = *self.start.get_or_insert(obs.t);
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
         let mut out = Vec::new();
-        for (tw, wire) in self.order.tripwires.iter().zip(&mut self.wires) {
-            if tw.source != obs.source {
+        for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
+            if wp.source != obs.source {
                 continue;
             }
-            let mut fields: BTreeMap<String, String> = tw
+            let mut fields: BTreeMap<String, String> = wp
                 .key
                 .iter()
                 .map(|f| (f.clone(), obs.fields.get(f).cloned().unwrap_or_else(|| "-".into())))
@@ -217,16 +217,16 @@ impl Engine {
             if !known && wire.keys.len() + wire.seen.len() >= self.order.settings.max_keys {
                 if !wire.overflowed {
                     wire.overflowed = true;
-                    out.push(report(&self.order, tw, BTreeMap::new(), obs.t, "overflow"));
+                    out.push(hit(&self.order, wp, BTreeMap::new(), obs.t, "overflow"));
                 }
                 (name, fields) = (OTHER.into(), BTreeMap::from([("*".into(), OTHER.into())]));
             }
             let who = obs.fields.get("who").cloned();
             let n = obs.count.unwrap_or(1.0);
-            match &tw.measure {
+            match &wp.measure {
                 Measure::FirstSeen => {
-                    if wire.seen.insert(name) && !learning && tw.trigger.new {
-                        let mut r = report(&self.order, tw, fields, obs.t, "new");
+                    if wire.seen.insert(name) && !learning && wp.trigger.new {
+                        let mut r = hit(&self.order, wp, fields, obs.t, "new");
                         r.who = who;
                         out.push(r);
                     }
@@ -257,9 +257,9 @@ impl Engine {
     }
 
     /// Closes the interval ending at `t`: each key's measure goes through its model and triggers.
-    pub fn interval(&mut self, t: u64) -> Vec<Report> {
+    pub fn interval(&mut self, t: u64) -> Vec<Hit> {
         let mut out = Vec::new();
-        for (tw, wire) in self.order.tripwires.iter().zip(&mut self.wires) {
+        for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
             if let (Some(norm), Some(start)) = (&mut wire.norm, self.start) {
                 norm.begin(start);
             }
@@ -269,14 +269,14 @@ impl Engine {
             for name in names {
                 let k = wire.keys.get_mut(&name).expect("listed above");
                 let (matched, total) = (k.matched, k.n);
-                let x = match &tw.measure {
+                let x = match &wp.measure {
                     Measure::Count => Some(k.count),
                     Measure::Value | Measure::Ratio(_) if k.n == 0.0 => None,
                     Measure::Value => Some(k.sum / k.n),
                     Measure::Ratio(_) => Some(k.matched / k.n),
                     Measure::Each => {
-                        if k.count > 0.0 && tw.trigger.always {
-                            let mut r = report(&self.order, tw, k.fields.clone(), t, "always");
+                        if k.count > 0.0 && wp.trigger.always {
+                            let mut r = hit(&self.order, wp, k.fields.clone(), t, "always");
                             (r.count, r.who) = (Some(k.count as u64), k.who.take());
                             out.push(r);
                         }
@@ -296,7 +296,7 @@ impl Engine {
                     (None, None) => None,
                 };
                 {
-                    let sig = sig.filter(|_| tw.trigger.departure.is_some());
+                    let sig = sig.filter(|_| wp.trigger.departure.is_some());
                     if let Some(sig) = sig {
                         let (change, by, score, model) = match sig.change {
                             Change::Up { by, score, model, .. } => ("up", by, Some(score), Some(model)),
@@ -305,20 +305,20 @@ impl Engine {
                             Change::NewNormal { by } => ("new_normal", by, None, None),
                             Change::New | Change::Model { .. } => continue,
                         };
-                        let mut r = report(&self.order, tw, k.fields.clone(), t, "departure");
+                        let mut r = hit(&self.order, wp, k.fields.clone(), t, "departure");
                         (r.change, r.by, r.score, r.model) = (Some(change.into()), Some(round(by)), score.map(round), model);
                         r.who = k.who.clone();
                         out.push(r);
                     }
                 }
                 for (bound, limit, state, crossed) in [
-                    ("above", tw.trigger.above, &mut k.above, x > tw.trigger.above.unwrap_or(f64::INFINITY)),
-                    ("below", tw.trigger.below, &mut k.below, x < tw.trigger.below.unwrap_or(f64::NEG_INFINITY)),
+                    ("above", wp.trigger.above, &mut k.above, x > wp.trigger.above.unwrap_or(f64::INFINITY)),
+                    ("below", wp.trigger.below, &mut k.below, x < wp.trigger.below.unwrap_or(f64::NEG_INFINITY)),
                 ] {
                     let Some(limit) = limit else { continue };
                     if crossed != *state {
                         *state = crossed;
-                        let mut r = report(&self.order, tw, k.fields.clone(), t, bound);
+                        let mut r = hit(&self.order, wp, k.fields.clone(), t, bound);
                         r.change = Some(if crossed { "crossed" } else { "back" }.into());
                         r.by = Some(round(x - limit));
                         out.push(r);
@@ -332,16 +332,16 @@ impl Engine {
 }
 
 impl Wire {
-    fn new(tw: &Tripwire, settings: &OrderSettings) -> Self {
-        let modelled = matches!(tw.measure, Measure::Count | Measure::Value | Measure::Ratio(_))
-            && (tw.trigger.departure.is_some() || tw.model != ModelSpec::Auto);
+    fn new(wp: &Watchpoint, settings: &OrderSettings) -> Self {
+        let modelled = matches!(wp.measure, Measure::Count | Measure::Value | Measure::Ratio(_))
+            && (wp.trigger.departure.is_some() || wp.model != ModelSpec::Auto);
         let shape = modelled.then(|| {
-            let dep = tw.trigger.departure.clone().unwrap_or(Departure { k: default_k(), floor: 0.0, adopt: true });
+            let dep = wp.trigger.departure.clone().unwrap_or(Departure { k: default_k(), floor: 0.0, adopt: true });
             let mut shape = Shape::default();
             shape.settings.k = dep.k;
             shape.settings.interval_s = settings.interval_s;
             shape.settings.warmup = (settings.learn_s / settings.interval_s).max(1) as u32;
-            let (model, season) = match &tw.model {
+            let (model, season) = match &wp.model {
                 ModelSpec::Auto => (None, None),
                 ModelSpec::Level => (Some(Model::Level), None),
                 ModelSpec::Sparse => (Some(Model::Sparse), None),
@@ -350,7 +350,7 @@ impl Wire {
             shape.default = CounterSpec { floor: dep.floor, adopt: dep.adopt, season, model };
             shape
         });
-        let (norm, ratios) = match (shape, &tw.measure) {
+        let (norm, ratios) = match (shape, &wp.measure) {
             (Some(shape), Measure::Ratio(_)) => (None, Some((shape, HashMap::new()))),
             (shape, _) => (shape.map(Norm::new), None),
         };
@@ -358,10 +358,10 @@ impl Wire {
     }
 }
 
-fn report(order: &Order, tw: &Tripwire, key: BTreeMap<String, String>, t: u64, trigger: &str) -> Report {
-    Report {
+fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, trigger: &str) -> Hit {
+    Hit {
         order: order.version,
-        tripwire: tw.id.clone(),
+        watchpoint: wp.id.clone(),
         key,
         t,
         trigger: trigger.into(),

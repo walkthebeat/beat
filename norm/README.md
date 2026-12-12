@@ -72,13 +72,13 @@ fall is not what defeats it: a sharp, regular job is.
 step of a given size. Each is printed next to the theoretical value for the textbook chart with known parameters.
 At one sample a minute, ARL₀ = 10,080 is one false alarm per counter per week. About 25 seconds.
 
-## Orders
+## Standing orders
 
-An order is the sensor's instructions as data: a list of tripwires, each the same pipeline with every stage from a
-closed list (`src/order.rs`):
+Standing orders (an order, in code) are the sensor's instructions as data: a list of watchpoints, each the same
+pipeline with every stage from a closed list (`src/order.rs`):
 
 ```
-source → key → measure → model → trigger → report
+source → key → measure → model → trigger → hit
 ```
 
 - **key:** the source's fields that split observations into series (`level`, `path`, `unit`).
@@ -88,6 +88,6 @@ source → key → measure → model → trigger → report
 - **model:** `auto`, `level`, `sparse`, `seasonal`.
 - **trigger:** `new`, `always`, `departure` (k, floor, adopt), `above`, `below`.
 
-A report says where (tripwire and key), when, which trigger and by how much. Whether it matters is decided by
-whoever receives it. `cargo run --release --example run -- order.json observations.jsonl` prints the reports of an
-order over recorded or simulated observations.
+A hit says where (watchpoint and key), when, which trigger and by how much. Whether it matters is decided by
+whoever receives it (dispatch). `cargo run --release --example run -- order.json observations.jsonl` prints the
+hits of an order over recorded or simulated observations.

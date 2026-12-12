@@ -16,7 +16,7 @@ mod sparse;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Report, Trigger, Tripwire};
+pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Hit, Trigger, Watchpoint};
 
 use hourly::Hourly;
 use level::Level;
@@ -106,7 +106,7 @@ pub struct Season {
 }
 
 /// The shape of the statistics norm keeps for a set of series: settings, a spec for named series, and the spec
-/// of every other series. An order's tripwire becomes one shape (order.rs).
+/// of every other series. An order's watchpoint becomes one shape (order.rs).
 #[derive(Clone, Debug, Default)]
 pub struct Shape {
     pub settings: Settings,

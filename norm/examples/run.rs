@@ -1,6 +1,6 @@
-//! Runs an order over observations and prints the reports, one JSON line each.
+//! Runs an order over observations and prints the hits, one JSON line each.
 //!
-//! `cargo run --release --example run -- order.json observations.jsonl > reports.jsonl`
+//! `cargo run --release --example run -- order.json observations.jsonl > hits.jsonl`
 //!
 //! observations.jsonl: one observation a line, in time order:
 //! `{"t": 1796875018, "source": "app-log", "fields": {"level": "INFO", "template": "..."}}`.
@@ -20,9 +20,9 @@ fn main() {
     let step = order.settings.interval_s;
     let mut engine = Engine::new(order);
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let mut emit = |reports: Vec<norm::Report>| {
-        for r in reports {
-            writeln!(out, "{}", serde_json::to_string(&r).expect("a report")).expect("stdout");
+    let mut emit = |hits: Vec<norm::Hit>| {
+        for r in hits {
+            writeln!(out, "{}", serde_json::to_string(&r).expect("a hit")).expect("stdout");
         }
     };
     let mut close: Option<u64> = None;
