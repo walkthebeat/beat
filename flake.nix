@@ -56,11 +56,18 @@
       # beat-probe-test: the probes in probe/tests against a fixture host, with the real tools behind pipe() and
       # osqueryi behind osq().
       probeArgs = { pname = "beat-probe"; version = release; src = ./probe; strictDeps = true; env = wasm.reproducible; };
-      sensorArgs = { pname = "beat-sensor-bin"; version = release; src = ./sensor; strictDeps = true; env = wasm.reproducible; };
+      # The sensor links norm (../norm, its watcher): the source holds both, and the build runs in sensor/.
+      sensorArgs = {
+        pname = "beat-sensor-bin"; version = release; strictDeps = true; env = wasm.reproducible;
+        src = pkgs.lib.fileset.toSource { root = ./.; fileset = pkgs.lib.fileset.unions [ ./sensor ./norm ]; };
+        cargoToml = ./sensor/Cargo.toml;
+        cargoLock = ./sensor/Cargo.lock;
+        postUnpack = ''cd $sourceRoot/sensor; sourceRoot="."'';
+      };
       probeDeps = craneLib.buildDepsOnly probeArgs;
       sensorDeps = craneLib.buildDepsOnly sensorArgs;
-      # norm: learns what normal looks like for the counters and events the sensor watches (norm/README.md). A
-      # library the sensor will link; its check runs the models against simulated series.
+      # norm: learns what normal looks like for the counters and events the sensor watches (norm/README.md). The
+      # sensor's watcher links it; its check runs the models against simulated series.
       normArgs = { pname = "beat-norm"; version = release; src = ./norm; strictDeps = true; env = wasm.reproducible; };
       normTest = craneLib.cargoTest (normArgs // { cargoArtifacts = craneLib.buildDepsOnly normArgs; });
       probe = craneLib.buildPackage (probeArgs // { cargoArtifacts = probeDeps; doCheck = false; });

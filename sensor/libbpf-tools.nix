@@ -16,6 +16,13 @@ stdenv.mkDerivation {
   # The BPF objects are built by unwrapped clang for the bpf target: no stack protector there, and the kernel's uapi
   # headers (asm-generic/errno.h) after the source's own.
   hardeningDisable = [ "all" ];
+  # The watcher (sensor/src/watch.rs) reads execsnoop's lines as they come, through a pipe: stdout line-buffered,
+  # or a quiet host's exec waits in the buffer for minutes.
+  postPatch = ''
+    substituteInPlace libbpf-tools/execsnoop.c --replace-fail \
+      'LIBBPF_OPTS(bpf_object_open_opts, open_opts);' \
+      'LIBBPF_OPTS(bpf_object_open_opts, open_opts); setvbuf(stdout, NULL, _IOLBF, 0);'
+  '';
   # Each catalog entry names one of these (probe/src/catalog.rs).
   apps = "biolatency runqlat execsnoop opensnoop tcpconnect tcplife offcputime cpudist syscount";
   # The BPF objects' BTF names their source files: relative to libbpf-tools/, not the build directory (and not mapped
