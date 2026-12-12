@@ -12,7 +12,7 @@
 //!                               asks the service to admit this sensor; waits for a member's approval (enroll.rs)
 //!   beat-sensor configure --api URL --org-root NAME=KEY... [--name NAME] [--bus URL] [--no-enroll]
 //!                               points it at a service and the org it obeys, restarts it, enrols it (configure.rs)
-//!   beat-sensor watch --order FILE [--journalctl PATH] [--bpf-tools DIR] [--observations FILE]
+//!   beat-sensor watch --order FILE [--log FILE]... [--journalctl PATH] [--bpf-tools DIR] [--observations FILE]
 //!                               runs standing orders on this host's sources and prints the hits (watch.rs)
 //!
 //! Connects *out* to NATS; nothing listens on the host. Subscribes to beat.ask.all and beat.ask.host.<name>, runs

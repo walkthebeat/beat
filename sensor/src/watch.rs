@@ -1,6 +1,7 @@
 //! The watcher: runs standing orders on the host's own sources with norm's engine and writes the hits.
 //!
-//!   beat-sensor watch --order FILE [--journalctl PATH] [--bpf-tools DIR] [--observations FILE]
+//!   beat-sensor watch --order FILE [--log FILE]... [--journalctl PATH] [--bpf-tools DIR]
+//!                     [--observations FILE]
 //!
 //! Hits go to stdout, one JSON line each (norm's `Hit`). With `--observations`, everything it saw is appended to FILE
 //! too, one JSON line each, so a real host can be replayed through norm offline (`norm/examples/run.rs`). Runs as
@@ -9,6 +10,7 @@
 //!
 //! Sources, each observation tagged with the source's name, which is what an order's watchpoints name:
 //!   log          every journal entry: unit, level, template (each token holding a digit, and quoted text, masked)
+//!                each `--log FILE` too, followed across rotation: unit is its path, level the first level named
 //!   oom          the kernel killing a process for memory: process
 //!   login        sshd accepting a login: user, method, from
 //!   unit-exit    systemd's word on a unit's main process: unit, result
@@ -16,7 +18,7 @@
 //!                for a user's own slice); never its arguments, which may hold secrets
 //!   cpu, memory  each interval, the host's busy and used share, in percent
 //!   unit-memory  each interval, each system service's memory, in MiB: unit
-//!   io           each interval, each disk's reads and writes, in MiB: device
+//!   io           each interval, each disk's reads and writes, in MiB a second: device
 //! The fields carry names and templates, never a value read from a file; what leaves is the engine's hit, which says
 //! where, when and by how much, with a template as its hash (`egress`). What the watcher's own children do is marked `own` and dropped by the engine.
 //!
@@ -39,16 +41,18 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let mut journalctl = PathBuf::from("/usr/bin/journalctl");
     let mut bpf_tools: Option<PathBuf> = None;
     let mut keep: Option<PathBuf> = None;
+    let mut logs: Vec<String> = Vec::new();
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
             "--order" => order_path = Some(PathBuf::from(val()?)),
+            "--log" => logs.push(val()?),
             "--journalctl" => journalctl = PathBuf::from(val()?),
             "--bpf-tools" => bpf_tools = Some(PathBuf::from(val()?)),
             "--observations" => keep = Some(PathBuf::from(val()?)),
-            _ => anyhow::bail!("usage: beat-sensor watch --order FILE [--journalctl PATH] [--bpf-tools DIR] \
-                                [--observations FILE]"),
+            _ => anyhow::bail!("usage: beat-sensor watch --order FILE [--log FILE]... [--journalctl PATH] \
+                                [--bpf-tools DIR] [--observations FILE]"),
         }
     }
     let order_path = order_path.context("--order FILE is required")?;
@@ -68,6 +72,15 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let child = spawn_lines(journal, tx.clone(), journal_entry).context("starting journalctl")?;
     own.extend(child.id());
     children.push(child);
+
+    for path in logs {
+        let mut tail = Command::new("tail");
+        tail.args(["-n", "0", "-F", "--", &path]);
+        let child = spawn_lines(tail, tx.clone(), move |line, t| vec![log_line(&path, line, t)])
+            .context("starting tail")?;
+        own.extend(child.id());
+        children.push(child);
+    }
 
     match bpf_tools.map(|d| d.join("execsnoop")) {
         Some(execsnoop) => {
@@ -154,7 +167,8 @@ fn record(keep: &mut Option<std::io::BufWriter<std::fs::File>>, obs: &Observatio
 }
 
 /// Runs a source's program and turns each line of its output into observations, until it ends.
-fn spawn_lines(mut cmd: Command, tx: mpsc::Sender<Observation>, parse: fn(&str, u64) -> Vec<Observation>)
+fn spawn_lines(mut cmd: Command, tx: mpsc::Sender<Observation>,
+    parse: impl Fn(&str, u64) -> Vec<Observation> + Send + 'static)
     -> std::io::Result<tokio::process::Child> {
     cmd.stdout(std::process::Stdio::piped()).stdin(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = cmd.spawn()?;
@@ -238,6 +252,23 @@ fn journal_entry(line: &str, received: u64) -> Vec<Observation> {
         }
     }
     out
+}
+
+/// A line of a followed log file. Its level is the first word of its first eight that names one; `info` without any.
+fn log_line(path: &str, line: &str, t: u64) -> Observation {
+    let level = line.split_whitespace().take(8).find_map(|w| {
+        match w.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_uppercase().as_str() {
+            "EMERG" | "FATAL" | "PANIC" => Some("emerg"),
+            "CRITICAL" | "CRIT" => Some("crit"),
+            "ERROR" | "ERR" => Some("err"),
+            "WARNING" | "WARN" => Some("warning"),
+            "NOTICE" => Some("notice"),
+            "INFO" => Some("info"),
+            "DEBUG" => Some("debug"),
+            _ => None,
+        }
+    }).unwrap_or("info");
+    obs(t, "log", &[("unit", path.into()), ("level", level.into()), ("template", template(line))])
 }
 
 /// A log line's shape: each token holding a digit becomes `<*>`, and quoted text `"<*>"` (as Drain does). Capped,
@@ -327,11 +358,13 @@ fn user_name(uid: u32) -> String {
 struct Sampler {
     cpu: Option<(u64, u64)>,
     disks: HashMap<String, u64>,
+    at: Option<std::time::Instant>,
 }
 
 impl Sampler {
     fn sample(&mut self, t: u64) -> Vec<Observation> {
         let mut out = Vec::new();
+        let elapsed = self.at.replace(std::time::Instant::now()).map_or(1.0, |at| at.elapsed().as_secs_f64().max(0.001));
         let value = |source: &str, fields: &[(&str, String)], v: f64| Observation { value: Some(v), ..obs(t, source, fields) };
         if let Some((busy, total)) = std::fs::read_to_string("/proc/stat").ok().and_then(|s| cpu_times(&s)) {
             if let Some((b0, t0)) = self.cpu.replace((busy, total)) {
@@ -357,7 +390,9 @@ impl Sampler {
         if let Ok(stats) = std::fs::read_to_string("/proc/diskstats") {
             for (device, sectors) in disk_sectors(&stats, |d| Path::new("/sys/block").join(d).exists()) {
                 if let Some(before) = self.disks.insert(device.clone(), sectors) {
-                    out.push(value("io", &[("device", device)], sectors.saturating_sub(before) as f64 * 512.0 / 1048576.0));
+                    // a rate, so that its mean over a longer interval is that interval's rate (replay)
+                    let mib = sectors.saturating_sub(before) as f64 * 512.0 / 1048576.0;
+                    out.push(value("io", &[("device", device)], mib / elapsed));
                 }
             }
         }
@@ -449,6 +484,15 @@ mod tests {
         assert!(exec_line("0     x                4243   1      -2 /nope  ...", 1).is_empty());
         assert_eq!(program_name("/nix/store/0123456789abcdefghijklmnopqrstuv-coreutils-9.5/bin/ls"),
                    "/nix/store/*-coreutils-9.5/bin/ls");
+    }
+
+    #[test]
+    fn file_lines_have_a_level() {
+        let o = log_line("/var/log/a.log", "2026-12-12 18:00:00,123 ERROR [42] orders: payment timeout for 17", 5);
+        assert_eq!((o.source.as_str(), o.fields["unit"].as_str(), o.fields["level"].as_str()),
+                   ("log", "/var/log/a.log", "err"));
+        assert_eq!(o.fields["template"], "<*> <*> ERROR <*> orders: payment timeout for <*>");
+        assert_eq!(log_line("x", "plain text", 5).fields["level"], "info");
     }
 
     #[test]
