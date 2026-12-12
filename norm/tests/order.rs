@@ -1,11 +1,11 @@
-//! An order run over a few hand-made observations: each trigger reports what it should, and nothing else.
+//! An order run over a few hand-made observations: each trigger hits what it should, and nothing else.
 
-use norm::{Engine, Observation, Order, Report};
+use norm::{Engine, Observation, Order, Hit};
 
 const ORDER: &str = r#"{
   "version": 3,
   "settings": {"interval_s": 60, "learn_s": 1200},
-  "tripwires": [
+  "watchpoints": [
     {"id": "templates", "source": "app-log", "key": ["template"], "measure": "first_seen", "trigger": {"new": true}},
     {"id": "config", "source": "etc", "key": ["path"], "measure": "each", "trigger": {"always": true}},
     {"id": "levels", "source": "app-log", "key": ["level"], "measure": "count",
@@ -23,7 +23,7 @@ fn obs(t: u64, source: &str, fields: &[(&str, &str)], value: Option<f64>) -> Obs
     Observation { t, source: source.into(), fields, value, ..Observation::default() }
 }
 
-fn run(feed: impl Fn(u64) -> Vec<Observation>, minutes: u64) -> Vec<Report> {
+fn run(feed: impl Fn(u64) -> Vec<Observation>, minutes: u64) -> Vec<Hit> {
     let order: Order = serde_json::from_str(ORDER).unwrap();
     let mut engine = Engine::new(order);
     let mut out = Vec::new();
@@ -37,8 +37,8 @@ fn run(feed: impl Fn(u64) -> Vec<Observation>, minutes: u64) -> Vec<Report> {
 }
 
 #[test]
-fn each_trigger_reports_its_own_change() {
-    let reports = run(
+fn each_trigger_hits_on_its_own_change() {
+    let hits = run(
         |t| {
             let m = t / 60;
             let mut v = Vec::new();
@@ -62,9 +62,9 @@ fn each_trigger_reports_its_own_change() {
         },
         200,
     );
-    let got: Vec<String> = reports
+    let got: Vec<String> = hits
         .iter()
-        .map(|r| format!("{} {} {} {}", r.t / 60, r.tripwire, r.trigger, r.change.clone().unwrap_or_default()))
+        .map(|r| format!("{} {} {} {}", r.t / 60, r.watchpoint, r.trigger, r.change.clone().unwrap_or_default()))
         .collect();
     let want = [
         "100 templates new ",   // a template never seen
@@ -82,7 +82,7 @@ fn each_trigger_reports_its_own_change() {
     for w in want {
         assert!(got.iter().any(|g| g == w), "missing {w:?} in {got:#?}");
     }
-    assert_eq!(got.len(), want.len(), "unexpected reports: {got:#?}");
-    let config = reports.iter().find(|r| r.tripwire == "config").unwrap();
+    assert_eq!(got.len(), want.len(), "unexpected hits: {got:#?}");
+    let config = hits.iter().find(|r| r.watchpoint == "config").unwrap();
     assert_eq!((config.who.as_deref(), config.count), (Some("sam"), Some(1)));
 }

@@ -9,7 +9,7 @@ description = "Learns what normal looks like for each counter and event the sens
 name = "norm"
 
 [dependencies]
-# Only to read orders and write reports. norm is pure computation: observations come in with their time, reports go
+# Only to read orders and write hits. norm is pure computation: observations come in with their time, hits go
 # out; no I/O, no clock.
 serde = { version = "1", features = ["derive"] }
 
