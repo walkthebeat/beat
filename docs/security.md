@@ -133,8 +133,18 @@ a list of **watchpoints**. A watchpoint is a standing, read-only question about 
 answers (a **hit**) only when its condition comes true. An order holds nothing else: it is data, with no code and no
 command, and a field the sensor does not know refuses the whole order.
 
-`beat-sensor watch` runs one order from a file, started by hand as root. The sensor does not start it yet, and an order
-does not yet arrive signed over the bus.
+An order is signed as a question is, by a member and by the service, and the sensor checks both. It lives for weeks, so
+three more things are checked (`sensor/src/orders.rs`; the rules are in `docs/protocol.md`, "Standing orders"):
+
+- **An old order cannot be sent again.** Only a newer one replaces the one held, also across a restart.
+- **An order ends with its owner.** It cannot outlive its owner's credential, and it stops within 20 seconds or so of its
+  owner going on the deny list.
+- **The service cannot end one.** That takes a member's signature. What the service can do is not pass one on.
+
+A sensor installed anew holds nothing, so it takes any order for its host that is still in force, an older one too.
+
+`beat-sensor watch` runs one order from a file, which is how the sensor starts it and how one is tried by hand. The
+service does not hand out orders yet.
 
 Five things hold for every watchpoint, whatever its order says:
 

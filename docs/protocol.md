@@ -23,6 +23,8 @@ the relations (survey, target, times).
 | `beat.heartbeat.<name>` | core NATS | heartbeat | sensor | (the entry is signed JSON) |
 | `beat.guide.put` | request | the builtins guide | sensor | reply `{"hash"}`: kept by it |
 | `beat.deny.get` | request | none | sensor | reply: the org root's deny list as the root signed it, or empty |
+| `beat.order.get.<name>` | request | `{"held": version}` | sensor | reply: the host's standing order, when newer than the one held, else empty. Headers of the reply: Beat-Cred, Beat-Key, Beat-Targets |
+| `beat.hits.<name>` | request | sealed hits | sensor | Beat-Order, Beat-Batch, Beat-Target, Beat-Sensor; reply as for an answer |
 
 `Beat-Phases` says where an answer's time went: `key=N,...`, in milliseconds except keys ending in `_calls` (counts)
 and `_bytes`. The sensor's steps: `queue` (waiting for a slot), `secrets` (finding secret files), `run` (all of what
@@ -67,6 +69,43 @@ is slow: a collector that is behind replies late, and records what reached it be
 At the deadline it gives up. An answer that arrives twice is harmless: the collector writes by hash. Heartbeats, acks,
 the guide and the deny list are not retried: the next heartbeat (every 10 s) sends them again.
 
+## Standing orders
+
+A **standing order** is a list of watchpoints that stays on a host (`docs/security.md`, "What a watchpoint can do").
+What one sends when its condition comes true is a **hit**. A host holds one order.
+
+**The order** is JSON: `{version, owner, expires, logs, settings, watchpoints}` (`norm/src/order.rs`). It is signed as
+a question is, kind `order`: by a member, and by the collector over the same bytes. `Beat-Targets` names its hosts, and
+`Beat-Key` is the public key its hits are sealed to, which is the collector's.
+
+The sensor asks for it every 10 s, saying which version it holds (0 for none). It takes an order only when all of this
+holds:
+
+- both signatures are good, and the member is not on the deny list;
+- `Beat-Targets` names this host;
+- `owner` is the member who signed;
+- `version` is higher than the one held. A version is the time the order was issued, in unix seconds, so one more than
+  5 minutes in the future is refused: no later order could replace it;
+- `expires` is at most 30 days ahead, and not after the member's credential;
+- it stays inside the sensor's limits.
+
+It keeps the order in a file, so that a restart of the sensor, or of the service, does not stop the watching, and an
+older order cannot come back. It checks all but the version again every 10 s: an order ends when its owner is denied, or
+when its root's or collector's key leaves the host.
+
+An order with no watchpoints ends the one before it. Ending one therefore takes a member's signature too: the service
+can keep an order from a host, but cannot make one or end one.
+
+**Hits** go in batches: `{v: 1, hits: [...], lost: N}`, sealed to the order's key with the order's version and the host
+in the `info`, and signed by the sensor (kind `hits`). `Beat-Order` is the order's version. `Beat-Batch` names the batch,
+and stays the same when it is sent again, so a batch that arrives twice is one. The sensor sends a batch until the
+service says it is stored. Up to 1000 hits wait in memory meanwhile. Past that, new ones are not kept, and `lost` says
+how many. A restart of the sensor loses those that wait.
+
+**The heartbeat** says how the order is doing, in `order`: `version`, `owner`, `state` (`starting`, `watching`,
+`failing`, `ended` or `refused`), `why`, `restarts`, `refused` (the last order not taken, and why) and `waiting`. It is
+null on a sensor that cannot run one: questions there do not run in systemd units.
+
 ## Blobs
 
 - **Canonical JSON:** sorted keys, no whitespace, UTF-8. Writers write it; receivers hash the bytes they got
@@ -82,7 +121,7 @@ the guide and the deny list are not retried: the next heartbeat (every 10 s) sen
 ## Signatures
 
 - **One rule:** an Ed25519 signature covers the message's kind (`ask`, `ack`, `answer`, `heartbeat`, `enroll`,
-  `bus`), all its other `Beat-*` headers, and the payload's hash, as canonical JSON (`signed_bytes`). A header given
+  `bus`, `order`, `hits`), all its other `Beat-*` headers, and the payload's hash, as canonical JSON (`signed_bytes`). A header given
   twice is refused.
 - **C14. A question carries two signatures over the same bytes:** the member's (`Beat-Signature`) and the
   collector's (`Beat-Countersignature`). `Beat-Key`, the survey's public key, is the collector's, so a member cannot
@@ -110,6 +149,7 @@ Raw 32-byte keys in base64, one per file.
 | `/etc/beat-sensor/roots/<name>.pub` | the org roots it obeys (`configure --org-root`) |
 | `/etc/beat-sensor/collectors/<name>.pub` | the collector keys that must countersign (from the service, at `configure`) |
 | `/var/lib/beat-sensor/state/deny.json` | the newest deny list it has taken |
+| `/var/lib/beat-sensor/state/order.json` | the standing order it holds, as it was signed |
 
 Any key in a directory counts, so a key is rotated by adding the new one, switching, then removing the old.
 
@@ -138,7 +178,7 @@ each other's questions, and two orgs may each have a sensor of the same name.
 
 | Login | Key | Life | Subscribe | Publish |
 | --- | --- | --- | --- | --- |
-| sensor `<name>` | its enrolled key | an hour | `beat.ask.all`, `beat.ask.host.<name>`, `_INBOX_<name>.>` | `beat.ack.*`, `beat.answer.*`, `beat.heartbeat.<name>`, `beat.guide.put`, `beat.deny.get` |
+| sensor `<name>` | its enrolled key | an hour | `beat.ask.all`, `beat.ask.host.<name>`, `_INBOX_<name>.>` | `beat.ack.*`, `beat.answer.*`, `beat.heartbeat.<name>`, `beat.guide.put`, `beat.deny.get`, `beat.order.get.<name>`, `beat.hits.<name>` |
 | collector | the service's | a day | everything in the account | everything in the account |
 | API | the service's | a day | `_INBOX_serve.>` | `beat.api.>`, `beat.cp.>` |
 

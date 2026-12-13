@@ -83,16 +83,17 @@ pub fn verify_header(key: &VerifyingKey, header: &str, kind: &str, headers: &Hea
 /// What sealing adds to an answer: the encapsulated key (32 bytes) and the AEAD tag (16).
 pub const OVERHEAD: usize = 48;
 
-pub fn info(survey: &str, target: &str) -> Vec<u8> {
-    [b"beat-answer/v1\0".as_slice(), survey.as_bytes(), b"\0", target.as_bytes()].concat()
+/// HPKE's info: what is sealed (`answer` or `hits`), for which survey or order, by which target. It opens for no other.
+pub fn info(what: &str, of: &str, target: &str) -> Vec<u8> {
+    format!("beat-{what}/v1\0{of}\0{target}").into_bytes()
 }
 
-/// Seals an answer to the survey's public key (Beat-Key, base64): encapsulated key + ciphertext.
-pub fn seal(public_b64: &str, survey: &str, target: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+/// Seals to the survey's or the order's public key (Beat-Key, base64): encapsulated key + ciphertext.
+pub fn seal(public_b64: &str, what: &str, of: &str, target: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let raw = STANDARD.decode(public_b64.trim()).map_err(|e| format!("Beat-Key is not base64: {e}"))?;
     let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&raw).map_err(|e| format!("Beat-Key: {e}"))?;
     let (enc, ct) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-        &OpModeS::Base, &pk, &info(survey, target), plaintext, b"", &mut OsRng)
+        &OpModeS::Base, &pk, &info(what, of, target), plaintext, b"", &mut OsRng)
         .map_err(|e| format!("sealing: {e}"))?;
     Ok([enc.to_bytes().as_slice(), &ct].concat())
 }
@@ -171,6 +172,7 @@ pub struct Member {
     pub key: VerifyingKey,
     pub root: String,
     pub not_before: i64,
+    pub not_after: i64,
 }
 
 /// The member a credential names (Beat-Cred: base64 of canonical JSON {kind, name, key, not_before, not_after, issuer,
@@ -199,7 +201,7 @@ pub fn check_credential(text: &str, roots: &[Trusted], now: i64) -> Result<Membe
     let key = fields.get("key").and_then(Value::as_str).and_then(|k| STANDARD.decode(k).ok())
         .and_then(|k| <[u8; 32]>::try_from(k).ok()).and_then(|k| VerifyingKey::from_bytes(&k).ok())
         .ok_or(format!("credential of {name:?}: no Ed25519 key"))?;
-    Ok(Member { name, key, root: root.name.clone(), not_before: nb })
+    Ok(Member { name, key, root: root.name.clone(), not_before: nb, not_after: na })
 }
 
 /// The org root's deny list (docs/security.md H16; seal.py `deny_list`): credentials of a name issued before a time are
@@ -233,6 +235,23 @@ pub fn check_deny(data: &[u8], roots: &[Trusted]) -> Result<Deny, String> {
         .filter_map(|e| Some((e.get("name")?.as_str()?.to_string(), e.get("before")?.as_i64()?)))
         .collect();
     Ok(Deny { seq, entries })
+}
+
+/// Who asks: a member of the org (Beat-Cred, H16), not denied, who signed this message, countersigned by a collector
+/// key over the same bytes (C14). `what` names the message in what is refused; `kind` is what was signed.
+pub fn check_member(what: &str, kind: &str, h: &Headers, payload: &[u8], roots: &Path, collectors: &Path, deny: &Deny, now: i64)
+                    -> Result<Member, String> {
+    let roots = read_keys(roots).map_err(|e| format!("{e:#}"))?;
+    let cred = get(h, "Beat-Cred").ok_or_else(|| format!("{what} without Beat-Cred (a member's credential)"))?;
+    let member = check_credential(cred, &roots, now).map_err(|e| format!("{what}: {e}"))?;
+    verify_header(&member.key, SIGNATURE, kind, h, payload)
+        .map_err(|e| format!("{what} from {} (root {}): {e}", member.name, member.root))?;
+    if let Some(why) = deny.denies(&member) {
+        return Err(format!("{what}: {why}"));
+    }
+    let collectors = read_keys(collectors).map_err(|e| format!("{e:#}"))?;
+    verify_any(&collectors, "collector", COUNTERSIGNATURE, kind, h, payload).map_err(|e| format!("{what} {e}"))?;
+    Ok(member)
 }
 
 /// `beat-sensor keygen FILE`: the sensor's signing key, created when missing (0600); returns the public key.
@@ -336,13 +355,19 @@ mod tests {
         let open = |sealed: &[u8], target: &str| {
             let enc = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&sealed[..32]).unwrap();
             hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
-                &OpModeR::Base, &sk, &enc, &info(survey, target), &sealed[32..], b"")
+                &OpModeR::Base, &sk, &enc, &info("answer", survey, target), &sealed[32..], b"")
         };
         let from_python = STANDARD.decode(s["sealed"].as_str().unwrap()).unwrap();
         assert_eq!(open(&from_python, target).unwrap(), s["plaintext"].as_str().unwrap().as_bytes());
         assert!(open(&from_python, "another-host").is_err());
-        let ours = seal(s["public"].as_str().unwrap(), survey, target, b"an answer").unwrap();
+        let ours = seal(s["public"].as_str().unwrap(), "answer", survey, target, b"an answer").unwrap();
         assert_eq!(open(&ours, target).unwrap(), b"an answer");
+        let h = &v["sealed_hits"];
+        let (of, target, sealed) = (h["of"].as_str().unwrap(), h["target"].as_str().unwrap(), STANDARD.decode(h["sealed"].as_str().unwrap()).unwrap());
+        let enc = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&sealed[..32]).unwrap();
+        let opened = hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+            &OpModeR::Base, &sk, &enc, &info("hits", of, target), &sealed[32..], b"").unwrap();
+        assert_eq!(opened, h["plaintext"].as_str().unwrap().as_bytes());
     }
 
     /// The heartbeat Python checks: same entry, same signature (Ed25519 is deterministic).

@@ -91,7 +91,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         std::os::unix::fs::chown(p, Some(uid), None)?;
     }
 
-    stop(&o).await; // one left by a `beat-sensor watch` that was killed
+    stop(&o.systemd).await; // one left by a `beat-sensor watch` that was killed
     let life = order.expires.saturating_sub(crate::unix_now() as u64) + GRACE_S;
     let hidden = hidden_dirs()?;
     let mut exec = None;
@@ -129,7 +129,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         _ = term.recv() => None,
         _ = int.recv() => None,
     };
-    stop(&o).await;
+    stop(&o.systemd).await;
     if let Some(mut e) = exec {
         let _ = e.wait().await;
     }
@@ -140,9 +140,9 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
 }
 
 /// Stops both units, and waits until systemd has forgotten them: their names are free only then.
-async fn stop(o: &Options) {
+pub async fn stop(systemd: &Path) {
     let systemctl = |args: &[&str]| {
-        let mut c = Command::new(o.systemd.join("systemctl"));
+        let mut c = Command::new(systemd.join("systemctl"));
         c.args(args).args([WATCH, EXEC]).stderr(Stdio::null());
         c
     };

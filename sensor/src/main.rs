@@ -1,7 +1,7 @@
 //! beat-sensor: answers questions published on NATS (docs/protocol.md; the protocol is in wire.rs).
 //!
 //!   beat-sensor --nats URL --probe PATH --tools DIR --cache DIR --key FILE --roots DIR --collector-keys DIR
-//!               [--name NAME] [--deny FILE]
+//!               [--name NAME] [--deny FILE] [--order FILE [--tail PATH]]
 //!               [--label k=v]... [--osqueryi PATH] [--journalctl PATH] [--bpf-tools DIR] [--tcpdump PATH]
 //!               [--placeholders DIR | --no-sandbox] [--question-user NAME]
 //!               [--concurrency N] [--unit-property P]... [--systemd DIR]
@@ -33,6 +33,9 @@
 //! --name defaults to the host name. --no-sandbox runs beat-probe directly (development, no root).
 //! --unit-property: a systemd property for every question's unit, as `systemd-run -p` takes it; installed from an
 //! image, MountImages= gives the questions the image's /nix/store (docs/security.md M16).
+//! --order: the sensor takes a standing order from the service, keeps it in FILE and runs it (orders.rs). Only where
+//! questions run in systemd units: not with --bwrap, --landlock or --no-sandbox. --tail: the `tail` that follows the
+//! order's log files.
 //! --tcpdump: capture() for questions (capture.rs): the sensor runs it in a unit of its own and passes the pcap back;
 //! without it, or with --no-sandbox, questions have no capture().
 //! --question-user: the user questions and the secret walk run as, with their capabilities ambient (runner.rs
@@ -57,6 +60,7 @@ mod configure;
 mod enroll;
 mod kube;
 mod landlock;
+mod orders;
 mod runner;
 mod seal;
 mod wire;
@@ -104,6 +108,8 @@ struct Config {
     /// signed it and its seq is higher; kept in `deny_file` (--deny), so a restart cannot roll it back.
     deny: std::sync::Mutex<seal::Deny>,
     deny_file: Option<PathBuf>,
+    /// The host's standing order (--order), where the sensor can run one.
+    orders: Option<orders::Orders>,
     /// Unix seconds this sensor started: a question issued before then may be a replay (`seen` was empty).
     started: i64,
     /// Counts the bus's (re)connections: an answer in flight when the connection dropped is sent again (`deliver`).
@@ -112,6 +118,7 @@ struct Config {
 
 fn parse(argv: &[String]) -> anyhow::Result<Config> {
     let (mut nats, mut api, mut name, mut probe, mut tools, mut cache) = (None, None, None, None, None, None);
+    let mut tail: Option<PathBuf> = None;
     let (mut osqueryi, mut journalctl, mut placeholders, mut no_sandbox) = (None, None, None, false);
     let (mut bpf_tools, mut unit_props, mut systemd) = (None, vec![], PathBuf::from("/usr/bin"));
     let mut tcpdump: Option<PathBuf> = None;
@@ -121,7 +128,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
     let mut landlock = false;
     let mut kube: Option<PathBuf> = None;
     let mut seccomp_capture = None;
-    let (mut key, mut roots, mut collector, mut deny_file) = (None, None, None, None);
+    let (mut key, mut roots, mut collector, mut deny_file, mut order_file) = (None, None, None, None, None);
     let mut labels = serde_json::Map::new();
     let mut concurrency = 2;
     let mut version = VERSION.to_string();
@@ -137,6 +144,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
             "--cache" => cache = Some(PathBuf::from(val()?)),
             "--osqueryi" => osqueryi = Some(PathBuf::from(val()?)),
             "--journalctl" => journalctl = Some(PathBuf::from(val()?)),
+            "--tail" => tail = Some(PathBuf::from(val()?)),
             "--bpf-tools" => bpf_tools = Some(PathBuf::from(val()?)),
             "--tcpdump" => tcpdump = Some(PathBuf::from(val()?)),
             "--question-user" => question_user = Some(val()?),
@@ -153,6 +161,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
             "--key" => key = Some(PathBuf::from(val()?)),
             "--roots" => roots = Some(PathBuf::from(val()?)),
             "--deny" => deny_file = Some(PathBuf::from(val()?)),
+            "--order" => order_file = Some(PathBuf::from(val()?)),
             "--collector-keys" => collector = Some(PathBuf::from(val()?)),
             "--unit-property" => unit_props.push(val()?),
             "--systemd" => systemd = PathBuf::from(val()?),
@@ -220,7 +229,28 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
     let deny = deny_file.as_ref().and_then(|f| std::fs::read(f).ok())
         .and_then(|d| seal::check_deny(&d, &seal::read_keys(&roots).ok()?).map_err(|e| eprintln!("--deny: {e}")).ok())
         .unwrap_or_default();
+    let probe = probe.context("--probe is required")?;
+    let orders = match (order_file, &question_user, &bwrap) {
+        (Some(f), Some((user, _)), None) if sandbox.is_some() => {
+            let mut args = vec!["--probe".to_string(), probe.display().to_string(), "--question-user".into(), user.clone(),
+                                "--systemd".into(), systemd.display().to_string()];
+            let mut path = |flag: &str, p: &Option<PathBuf>| {
+                args.extend(p.iter().flat_map(|p| [flag.to_string(), p.display().to_string()]));
+            };
+            path("--journalctl", &journalctl);
+            path("--tail", &tail);
+            path("--bpf-tools", &bpf_tools);
+            args.extend(unit_props.iter().flat_map(|p| ["--unit-property".to_string(), p.clone()]));
+            Some(orders::Orders::new(f, args, systemd.clone()))
+        }
+        (Some(_), ..) => {
+            eprintln!("--order: this sensor runs no standing orders: they need systemd units and the question user");
+            None
+        }
+        (None, ..) => None,
+    };
     Ok(Config {
+        orders,
         key: seal::read_signing(&key).with_context(|| format!("--key {}", key.display()))?,
         deny: std::sync::Mutex::new(deny),
         deny_file,
@@ -235,7 +265,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
         concurrency,
         version,
         runner: Runner {
-            probe: probe.context("--probe is required")?,
+            probe,
             tools,
             cache,
             landlock,
@@ -363,17 +393,8 @@ fn subjects_of(text: &str) -> Result<String, String> {
 /// sensor (no log line); Err(Some(why)): refused.
 fn admit(cfg: &Config, seen: &Seen, msg: &async_nats::Message) -> Result<Ask, Option<String>> {
     let h = seal::headers_of(msg).map_err(Some)?;
-    let roots = seal::read_keys(&cfg.roots).map_err(|e| Some(format!("{e:#}")))?;
-    let cred = seal::get(&h, "Beat-Cred").ok_or_else(|| Some("question without Beat-Cred (a member's credential)".into()))?;
-    let member = seal::check_credential(cred, &roots, unix_now()).map_err(|e| Some(format!("question: {e}")))?;
-    seal::verify_header(&member.key, seal::SIGNATURE, "ask", &h, &msg.payload)
-        .map_err(|e| Some(format!("question from {} (root {}): {e}", member.name, member.root)))?;
-    if let Some(why) = cfg.deny.lock().unwrap().denies(&member) {
-        return Err(Some(format!("question: {why}")));
-    }
-    let collectors = seal::read_keys(&cfg.collectors).map_err(|e| Some(format!("{e:#}")))?;
-    seal::verify_any(&collectors, "collector", seal::COUNTERSIGNATURE, "ask", &h, &msg.payload)
-        .map_err(|e| Some(format!("question {e}")))?;
+    seal::check_member("question", "ask", &h, &msg.payload, &cfg.roots, &cfg.collectors, &cfg.deny.lock().unwrap(), unix_now())
+        .map_err(Some)?;
     let survey = seal::get(&h, "Beat-Survey").unwrap_or("").to_string();
     if !wire::is_token(&survey) {
         return Err(Some(format!("survey id {survey:?} is not a subject token")));
@@ -482,7 +503,7 @@ async fn handle(cfg: Arc<Config>, client: async_nats::Client, slots: Arc<tokio::
     let size = body.len();
     // Sealed to the survey's key: the bus carries no readable answer. Its hash is not a header either (equal answers
     // would show as equal on the bus); the collector hashes what it opens.
-    let body = match seal::seal(&key, &survey, &cfg.name, &body) {
+    let body = match seal::seal(&key, "answer", &survey, &cfg.name, &body) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("survey {survey}: cannot seal the answer: {e}");
@@ -652,7 +673,7 @@ async fn heartbeat(cfg: Arc<Config>, client: async_nats::Client) {
         let entry = json!({"name": cfg.name, "sensor": cfg.version, "labels": cfg.labels, "started": started,
                            "guide": guide, "sandbox": cfg.runner.sandbox_mode(), "cluster_api": cfg.runner.kube.is_some(),
                            "question_user": cfg.runner.question_user_name(), "secret_walk": cfg.runner.walk_state(),
-                           "at": iso_now(),
+                           "at": iso_now(), "order": cfg.orders.as_ref().map(orders::Orders::heartbeat),
                            "roots": roots, "collectors": collectors, "root_keys": root_keys,
                            "deny": deny_seq});
         let entry = serde_json::Value::Object(seal::sign_entry(&cfg.key, entry.as_object().cloned().unwrap_or_default()));
@@ -721,6 +742,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("{} as {:?}: listening on {} and {} via {}", cfg.version, cfg.name, wire::ASK_ALL,
               wire::ask_host(&cfg.name), cfg.nats);
     tokio::spawn(heartbeat(cfg.clone(), client.clone()));
+    tokio::spawn(orders::follow(cfg.clone(), client.clone()));
     if cfg.runner.sandbox.is_some() {
         let walking = cfg.clone();
         tokio::spawn(async move { walking.runner.walk_forever().await });

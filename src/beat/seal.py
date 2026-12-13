@@ -552,7 +552,7 @@ class Enrolled:
 # --- what is signed ---------------------------------------------------------------------------------------------
 COUNTERSIGNATURE = "Beat-Countersignature"
 SIGNATURES = ("Beat-Signature", COUNTERSIGNATURE)  # what signed_bytes leaves out: both sign the same bytes
-KINDS = {"beat.ask.": "ask", "beat.ack.": "ack", "beat.answer.": "answer"}
+KINDS = {"beat.ask.": "ask", "beat.ack.": "ack", "beat.answer.": "answer", "beat.hits.": "hits"}
 HEARTBEAT_FRESH_S = 35   # the directory's TTL: an entry older than that is a replay or a stalled sensor
 
 
@@ -615,22 +615,23 @@ def check_heartbeat(entry: dict, enrolled: "Enrolled", now: float | None = None)
 
 
 # --- sealing -------------------------------------------------------------------------------------------------------
-def info(survey: str, target: str) -> bytes:
-    """HPKE's info: an answer sealed for one survey and target opens for no other."""
-    return b"beat-answer/v1\0" + survey.encode() + b"\0" + target.encode()
+def info(of: str, target: str, what: str = "answer") -> bytes:
+    """HPKE's info: what is sealed (an answer, or an order's hits), for which survey or order version, by which target.
+    It opens for no other."""
+    return f"beat-{what}/v1\0{of}\0{target}".encode()
 
 
 def survey_key() -> x25519.X25519PrivateKey:
     return x25519.X25519PrivateKey.generate()
 
 
-def seal(public: bytes, survey: str, target: str, plaintext: bytes) -> bytes:
+def seal(public: bytes, of: str, target: str, plaintext: bytes, what: str = "answer") -> bytes:
     """encapsulated key (32 bytes) + ciphertext: what the sensor publishes (and the scale simulator)."""
-    return SUITE.encrypt(plaintext, x25519.X25519PublicKey.from_public_bytes(public), info=info(survey, target))
+    return SUITE.encrypt(plaintext, x25519.X25519PublicKey.from_public_bytes(public), info=info(of, target, what))
 
 
-def open_sealed(private: x25519.X25519PrivateKey, survey: str, target: str, sealed: bytes) -> bytes:
+def open_sealed(private: x25519.X25519PrivateKey, of: str, target: str, sealed: bytes, what: str = "answer") -> bytes:
     try:
-        return SUITE.decrypt(sealed, private, info=info(survey, target))
+        return SUITE.decrypt(sealed, private, info=info(of, target, what))
     except (InvalidTag, ValueError) as e:
-        raise Refused(f"cannot open the answer: {type(e).__name__}") from None
+        raise Refused(f"cannot open the {what}: {type(e).__name__}") from None

@@ -98,5 +98,23 @@
  "deny": {
   "_": "a deny list (H16) signed by the root at seed: alice's credentials issued before 1800000100",
   "list": "{\"entries\":[{\"before\":1800000100,\"name\":\"alice\",\"until\":1900000000}],\"issued\":1800000100,\"issuer\":\"r1:56475aa75463\",\"seq\":7,\"signature\":\"gOHh5PDIof4Kq/bwQav6WHs2WwUITQpU35tkRNZG4a++IImgxqNpMmFFgmLKGt8eNbAnnqx5VhGLKdmb+OdpAg==\"}"
+ },
+ "order": {
+  "_": "alice's standing order for a and b (kind order), countersigned by the seed's key; valid at credential.now + 10",
+  "headers": {
+   "Beat-Cred": "eyJpc3N1ZXIiOiJyMTo1NjQ3NWFhNzU0NjMiLCJrZXkiOiJTQjdlZHkyaFY0WEo1Wm9JWWdHNHcvbkRCeEtlUDhiWDgwcWszKzFZRk9VPSIsImtpbmQiOiJtZW1iZXIiLCJuYW1lIjoiYWxpY2UiLCJub3RfYWZ0ZXIiOjE4MDI1OTIwMDAsIm5vdF9iZWZvcmUiOjE4MDAwMDAwMDAsInNpZ25hdHVyZSI6IjFoY2h0TmhZZGFsZzhaNzdtazVHN2Iva0VhaHhNMTF1aVZNekRURkdJU3QzU2hjWkRJdHJzcmtTd2tqdXpYVmtUTmpPbXlPNFFUVzc1ZnpvRzRKWkF3PT0ifQ==",
+   "Beat-Key": "fZwkMWU5glwYluV/KBl3Rnk85gy+461H2p0HuF+lXio=",
+   "Beat-Targets": "a,b",
+   "Beat-Signature": "amy2pu6in3WMW7Kt9orespqFPsu4N1YLEJ1+D4Yk2cBv5760tO/EpMf+xyUkLJufw7RzhHg3nAs53fGOU7TVDQ==",
+   "Beat-Countersignature": "TK+VV3W1ZrDEFn+ISP8X23NGvEOX5Ido5tBaJlbonO7CwQk1u8EUhenn/7/lyAZ/GWxzypRnMFaf1m5O/smJCw=="
+  },
+  "payload": "{\"expires\":1800086400,\"owner\":\"alice\",\"settings\":{\"interval_s\":60,\"learn_s\":600,\"max_keys\":100},\"version\":1800000005,\"watchpoints\":[{\"id\":\"programs\",\"key\":[\"program\",\"user\"],\"measure\":\"first_seen\",\"source\":\"exec\",\"trigger\":{\"new\":true}},{\"id\":\"cpu\",\"key\":[],\"measure\":\"value\",\"source\":\"cpu\",\"trigger\":{\"above\":90}}]}"
+ },
+ "sealed_hits": {
+  "_": "hits of that order from a, sealed to sealed.public",
+  "of": "1800000005",
+  "target": "a",
+  "plaintext": "{\"hits\":[{\"key\":{\"program\":\"/tmp/.x/kworkerd\",\"user\":\"deploy\"},\"order\":1800000005,\"t\":1800000700,\"trigger\":\"new\",\"watchpoint\":\"programs\"}],\"lost\":0,\"v\":1}",
+  "sealed": "mxQ0FpuLiHh/tuBOkxD+gfGGZQIrfgu+P6CHjQuCnmteJmquCYaJBqxZJq7y+BO9HGQZQsBWNwt94eraWC2ozqvpWh2gLjpWtBX+TAqoPYIFe3lNCJXtfedN36EGprOcfMy/dpi8lKqFQidLgFLZ+I3NgQC1h7yUL04/OoB48auER3n8zbq5dYKD8uJUJH6frbqy3Z6gaMSqv6fsrknjVYGokt8iJ7txbWSBBFkmpZulsBpQmDxfL+0fUS9rId85lKih1Tw8Xp35Dw=="
  }
 }
