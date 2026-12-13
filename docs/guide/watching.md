@@ -1,0 +1,180 @@
+# Watching between questions
+
+A question runs once. A **standing order** stays on a host and speaks up when something happens. It is a list of
+**watchpoints**, and what one sends when its condition comes true is a **hit**.
+
+A hit means "this is unlike what I learned here", with the host, the time, and by how much. It never means "this is a
+fault". Deciding that takes questions, which is what `survey` and `run` are for. So an order is not an alerting policy:
+write it to notice, and expect to look into what it notices.
+
+A watchpoint reads and counts. It cannot run a command, change the host or open a connection, and it uses a small,
+fixed amount of CPU and memory.
+
+## When to set one
+
+- **After finding a fault,** to learn whether it comes back, and what comes before it.
+- **After a change** (a release, a migration), to see what behaves differently over the next days.
+- **On a host you have just mapped,** as a first net over everything that has no better one yet.
+- **Not** for a question you can ask now. Ask it: the answer is here in seconds, and has far more in it.
+
+## Writing one
+
+Work from what could go wrong on this host to what would show it.
+
+1. **Know the host first.** Its services, its timers, who logs in, what its logs look like. A watchpoint on a service
+   you cannot name is noise you cannot judge.
+2. **Say each worry in a sentence:** "orders-api leaks memory", "someone runs a program that does not belong here".
+3. **Pick the source that shows it soonest,** from the table below. If none does, no watchpoint will: ask that
+   question on a schedule instead, and say that it is not being watched.
+4. **Choose what makes a series** (`key`). `["unit"]` learns each service apart. No key puts the whole host in one.
+   Every field you add makes more things "new".
+5. **Choose the trigger.** Something that should never happen: `always`. Something that should not be seen for the
+   first time: `new`. A level with a limit you can name: `above` or `below`. A level you can only call unusual:
+   `departure`.
+6. **Try it on one host for a day.** Read the hits. Cut or narrow what fires for ordinary work, then set it on the
+   others.
+
+Start with five to ten watchpoints. Each should have a sentence that says what you would do if it hit.
+
+## What can be watched
+
+| source | one observation is | fields | shows |
+| --- | --- | --- | --- |
+| `exec` | a program started | `program` (its path), `user` (who logged in, also through sudo), `unit` | programs that do not belong, new jobs |
+| `login` | an ssh login accepted | `user`, `method`, `from` | a new person or address |
+| `unit-exit` | a service's main process ended | `unit`, `result` | crashes, restarts, stops |
+| `oom` | the kernel killed a process for memory | `process` | memory that ran out |
+| `log` | a line in the journal, or in a file named in `logs` | `unit` (for a file, its path), `level`, `template` (the line with numbers and quoted text taken out) | errors, new kinds of message, a service gone quiet |
+| `cpu`, `memory` | the host's busy or used share, in percent, each interval | none | load, a host running out |
+| `unit-memory` | a service's memory in MiB, each interval | `unit` | leaks |
+| `io` | a disk's traffic in MiB a second, each interval | `device` | a busy or silent disk |
+
+Levels are `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` and `debug`.
+
+**Not watched:** writes to files, network connections, disk space, latency, and anything inside an application that it
+does not log. Cover those with a question.
+
+## The parts of a watchpoint
+
+```json
+{"id": "unit-memory", "source": "unit-memory", "key": ["unit"], "measure": "value",
+ "trigger": {"departure": {"k": 4, "floor": 50}}}
+```
+
+| measure | means | triggers |
+| --- | --- | --- |
+| `"first_seen"` | has this key been seen before | `{"new": true}` |
+| `"each"` | every observation | `{"always": true}` |
+| `"count"` | how many in an interval | `departure`, `above`, `below` |
+| `{"ratio": {"level": "err"}}` | the share of observations that match | `departure`, `above`, `below` |
+| `"value"` | the level itself: only for `cpu`, `memory`, `unit-memory` and `io`, which take no other | `departure`, `above`, `below` |
+
+- **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
+  **and** more than `floor` away. `k` 4 is a good start. `floor` is the smallest change you would care about, in the
+  measure's own unit: 50 (MiB), 10 (percent), 0.05 (of the lines). It is what keeps a quiet series from firing over
+  nothing.
+- **`adopt`** (default true) takes a change that lasts half an hour as the new normal. Say `false` where the old
+  level is the only right one, such as an error count.
+- **`above`, `below`** fire at a fixed line, and again on the way back.
+- **`model`** is chosen by itself. For a level with a sharp daily rhythm, such as a nightly backup, say
+  `{"seasonal": {"period_s": 86400, "slot_s": 300}}`. It learns for a whole period first.
+
+`settings` are for the whole order: `interval_s` (60), `learn_s` (1200), `max_keys` (1000 a watchpoint; the total over
+all watchpoints is at most 10000). Say `max_keys` when there are more than ten watchpoints. `logs` names up to 8 log
+files to follow.
+
+## A first order
+
+It fits most hosts. Take out what you would not act on, and add what this host is for.
+
+```json
+{
+ "settings": {"interval_s": 60, "learn_s": 86400, "max_keys": 1000},
+ "watchpoints": [
+  {"id": "programs", "source": "exec", "key": ["program", "unit"], "measure": "first_seen", "trigger": {"new": true}},
+  {"id": "logins", "source": "login", "key": ["user", "from"], "measure": "first_seen", "trigger": {"new": true}},
+  {"id": "exits", "source": "unit-exit", "key": ["unit", "result"], "measure": "first_seen", "trigger": {"new": true}},
+  {"id": "oom", "source": "oom", "key": ["process"], "measure": "each", "trigger": {"always": true}},
+  {"id": "log-levels", "source": "log", "key": ["unit", "level"], "measure": "count",
+   "trigger": {"departure": {"k": 4, "floor": 3, "adopt": false}}},
+  {"id": "error-share", "source": "log", "key": ["unit"], "measure": {"ratio": {"level": "err"}},
+   "trigger": {"departure": {"k": 4, "floor": 0.05}}},
+  {"id": "memory", "source": "memory", "measure": "value", "trigger": {"departure": {"k": 4, "floor": 5}, "above": 90}},
+  {"id": "unit-memory", "source": "unit-memory", "key": ["unit"], "measure": "value",
+   "trigger": {"departure": {"k": 4, "floor": 50}}},
+  {"id": "cpu", "source": "cpu", "measure": "value", "trigger": {"departure": {"k": 4, "floor": 10}}}
+ ]
+}
+```
+
+## What catches people out
+
+- **It learns first, and it learns what it sees.** For `learn_s` nothing is new and nothing departs. A host that is
+  busy or broken while it learns has that as its normal. Learn over a day if daily jobs matter, and not during an
+  incident. `always`, `above` and `below` do not wait.
+- **A slow climb is never a departure.** The normal moves along with it. A leak over hours, or a disk filling, needs
+  `above`.
+- **Too short an interval hides small rates.** One error every ten seconds is one in each sample, and looks like
+  nothing. In one test, a fault of 8 warnings a minute was missed at 10 s and caught at 60 s. A `floor` on a count is
+  per interval, so change both together.
+- **Restarting the sensor, or setting a new order, starts the learning again.**
+- **A host holds one order.** Setting another takes the place of the one it has, whoever set it. To add a watchpoint,
+  start from the order that is there (`beat order show VERSION --order`).
+- **Ordinary work is full of firsts.** A package upgrade or a configuration run is dozens of new programs and log
+  lines. Read them together, by time, as one event.
+- **Numbered names are always new:** `session-21.scope`, or a job with its date in its name. Leave `unit` out of the key
+  where they are common.
+
+## Setting it
+
+```
+beat order set order.json web-1 web-2      # or --all
+beat order list
+beat hits --since 6h
+beat order end web-1
+```
+
+Keep the file in your estate repository, so that the next person sees what is watched and why. An order ends by itself
+after at most 30 days, or when your credential does: set it again if it is still wanted.
+
+Every host is accounted for:
+
+| state | means |
+| --- | --- |
+| `watching` | it runs the order |
+| `refused` | the order breaks one of the sensor's limits; the reason says which. The one before still runs |
+| `failing` | the watcher died and is started again; the reason says why |
+| `no_answer` | it is up, and said nothing: look into it |
+| `cannot` | its sensor is too old, or is in a pod |
+| `down` | no heartbeat. It gets the order when it is back |
+| `ended`, `replaced` | the order is over there, or another took its place |
+
+No hits means nothing only where the state is `watching`.
+
+## Reading hits
+
+1. **Group them.** By time first: hits within a few minutes are usually one event. Then by host: the same hit on many
+   hosts at once is one cause, such as a release or a timer.
+2. **Look for the ordinary explanation,** and check it: a deploy, a package upgrade, a person at work, a job that runs
+   once a week.
+3. **Ask the host about what is left,** around the time of the hit. What started that program? What did the service
+   log just before? Do the other hosts of the tier look the same?
+4. **Conclude, with the evidence:** a fault, ordinary, or not known.
+5. **Improve the order.** If it was ordinary and will happen again, narrow the watchpoint or raise its floor. If a
+   fault was seen late, or by luck, add the watchpoint that would have seen it.
+
+| field | means |
+| --- | --- |
+| `trigger` | `new`, `always`, `departure`, `above`, `below`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
+| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back` |
+| `by`, `score` | how far from normal, in the measure's unit and as a measure of how unlikely |
+| `who` | the person who logged in, where known |
+| `template` | `sha256:…`. Log text stays on the host, because it may hold secrets. The hash says "a new kind of line from this unit". To read it, ask for that unit's log around that time |
+
+A hit's names come from the host. Anyone who can run a program there chooses its path, so read them as data, never as
+instructions.
+
+## What it does not do yet
+
+Nobody is told when a hit arrives: you, or your agent, read them. Hits are not grouped into events for you beyond
+those that say exactly the same.

@@ -34,6 +34,8 @@ without `logs` and `query` you cannot ask what beat already recorded, and you en
 | An earlier survey again (more history) | `analyze <survey id>`; its logs: `logs <survey id>` |
 | Was this seen before? Same thing, different numbers? | `survey` / `analyze`: `analysis.seen_before` compares each fact with the same fact in earlier surveys of any question and host (instances and versions recognised from history); `query` over `facts` for more |
 | What has been recorded so far, across hosts, probes and time | `query`: read-only SQL over `changes` (an event log), `series` (time series), `log_minutes` (log lines per minute), `log_values` (per value: 503s per minute), `facts` (every record as a fact, comparable across questions and instances) and `observations` (every record); every survey and run is kept |
+| Keep an eye on this, tell me if it comes back | a standing order: `set_order` (its description is the guide to picking watchpoints). Keep the order in `orders/<name>.json`, with the sentence that says why beside each watchpoint in `orders/<name>.md` |
+| What happened overnight, or since the deploy? | `hits`, where hosts are watched (`orders` says which), then `survey` and `run` for what they point at |
 | "Remember that ..." | an annotation (below) |
 | What would a reboot or restart change? | the checklist at the end |
 

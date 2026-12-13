@@ -8,11 +8,19 @@
       "Bash(@BEAT@ survey:*)",
       "Bash(@BEAT@ analyze:*)",
       "Bash(@BEAT@ logs:*)",
+      "Bash(@BEAT@ hits:*)",
+      "Bash(@BEAT@ order guide:*)",
+      "Bash(@BEAT@ order list:*)",
+      "Bash(@BEAT@ order show:*)",
       "Bash(@BEAT@ report draft:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
       "Bash(git log:*)",
       "Bash(git show:*)"
+    ],
+    "ask": [
+      "mcp__beat__set_order",
+      "mcp__beat__end_order"
     ],
     "deny": [
       "Bash(@BEAT@ survey delete:*)",

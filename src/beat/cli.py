@@ -1,4 +1,4 @@
-"""beat: the operator CLI. Questions to the beat service over HTTP (ask, sensors, survey, ...: BEAT_API), the org's
+"""beat: the operator CLI. Questions to the beat service over HTTP (ask, sensors, survey, order, hits, ...: BEAT_API), the org's
 signing keys (keys), signing in (login, whoami, logout), the org's trust policies (org trust), estate repositories (init, run), telling walkthebeat what is wrong (report). The service has its own command,
 `beat-service`."""
 from __future__ import annotations
@@ -166,6 +166,8 @@ def _main() -> None:
     sx.add_argument("sql")
     for x in (sl, ss, sa, sq, sx):
         x.add_argument("--json", action="store_true", help="print the API's JSON reply")
+    from . import order
+    order.arguments(sub)
     lg = sub.add_parser("logs", help="log summaries in a survey's answers (log_summary): templates across targets, "
                         "and a proposed curated set for the next question")
     lgs = lg.add_subparsers(dest="logs_cmd", required=True)
@@ -234,6 +236,9 @@ def _main() -> None:
 
     if a.cmd in ("ask", "sensors", "survey", "logs", "analyze", "dataset"):
         return _service(a)
+
+    if a.cmd in ("order", "hits"):
+        return order.main(a)
 
     if a.cmd == "report":
         from . import report
