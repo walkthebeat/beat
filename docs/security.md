@@ -143,8 +143,8 @@ three more things are checked (`sensor/src/orders.rs`; the rules are in `docs/pr
 
 A sensor installed anew holds nothing, so it takes any order for its host that is still in force, an older one too.
 
-`beat-sensor watch` runs one order from a file, which is how the sensor starts it and how one is tried by hand. The
-service does not hand out orders yet.
+`beat-sensor watch` runs one order from a file, which is how the sensor starts it and how one is tried by hand.
+Members set orders with `beat order set` (`docs/guide/watching.md`).
 
 Five things hold for every watchpoint, whatever its order says:
 

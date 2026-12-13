@@ -60,7 +60,8 @@ and the model provider your agent uses.
   production record yet.
 - **It can be wrong.** One run invented a trigger, one missed a live setting with confidence, and earlier runs needed
   a nudge to get past the symptom. Read its evidence as you would a colleague's.
-- **It answers when asked.** It does not watch your hosts or alert between sessions yet.
+- **It does not alert.** It watches hosts between questions where you set a standing order, but nobody is told of a
+  hit: you or your agent read them.
 
 ## Tell us what is wrong
 
@@ -70,4 +71,5 @@ We want to hear what broke, what confused you, and what your agent could not see
 
 - [Getting started](getting-started.md): from sign-up to a first question, on one host or many.
 - [The sensor](sensor.md): what it does on a host, what it sends, and how to remove it.
+- [Watching between questions](watching.md): standing orders, how to pick watchpoints, and how to read hits.
 - [beat on Kubernetes](kubernetes.md) (experimental): a sensor on every node, and one for the cluster's API.
