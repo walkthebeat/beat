@@ -642,7 +642,7 @@ impl Runner {
 }
 
 /// What every question's unit and the walk's have in common. The network is per unit: see HOST_NETWORK.
-const HARDENING: [&str; 11] = [
+pub(crate) const HARDENING: [&str; 11] = [
     "ProtectSystem=strict", "ProtectHome=read-only", "PrivateTmp=yes",
     "PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
     "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes", "WorkingDirectory=/",
@@ -658,7 +658,7 @@ const HARDENING: [&str; 11] = [
 /// (capture.rs), so it loses nothing.
 const HOST_NETWORK: [&str; 2] = ["RestrictAddressFamilies=AF_UNIX AF_NETLINK", "IPAddressDeny=any"];
 /// The walk's, and a capture question's: a network namespace of its own, with only loopback.
-const PRIVATE_NETWORK: &str = "PrivateNetwork=yes";
+pub(crate) const PRIVATE_NETWORK: &str = "PrivateNetwork=yes";
 /// The walk's limits: judgements, chosen to leave a busy host's work alone.
 const WALK_LIMITS: [&str; 5] = ["TasksMax=8", "CPUQuota=25%", "MemoryMax=256M", "IOSchedulingClass=idle", "Nice=19"];
 
@@ -724,7 +724,7 @@ fn merge(live: Vec<SecretFile>, walked: Vec<SecretFile>) -> Vec<SecretFile> {
 /// A path as a word of BindReadOnlyPaths=, or None when systemd cannot express it. Measured on systemd 255: a backslash
 /// keeps the next character literal for space, colon and backslash; a quote fails the unit whatever is done to it, and
 /// `\n` would mean a plain n, so a path with one of those or a control character cannot be covered.
-fn bind_word(path: &str) -> Option<String> {
+pub(crate) fn bind_word(path: &str) -> Option<String> {
     if path.chars().any(|c| c == '"' || c == '\'' || c.is_control()) {
         return None;
     }
@@ -812,7 +812,7 @@ fn status_text(code: Option<i32>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn file(path: &str) -> SecretFile {
@@ -878,7 +878,7 @@ mod tests {
 
     /// Who the root tests' questions run as: BEAT_TEST_USER (made when missing, as the sensor's unit does), default
     /// beat-question; "root" for the old way.
-    fn test_user() -> Option<(String, u32)> {
+    pub(crate) fn test_user() -> Option<(String, u32)> {
         let name = std::env::var("BEAT_TEST_USER").unwrap_or_else(|_| "beat-question".into());
         (name != "root").then(|| {
             let line = format!("u {name} - \"beat sensor questions\" / -");

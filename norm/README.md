@@ -22,6 +22,9 @@ Nothing is new, and nothing departs, during the first `warmup` intervals: norm i
 An event key keeps when it was last seen (the last 8 times) and how often. Its rate is a counter like any other,
 named `rate <key>`.
 
+An order also has bounds (`bounds.rs`): how many watchpoints, keys and hits, how long it may live, and which sources
+and fields exist. They are the sensor's, and it refuses an order outside them. `docs/security.md` says why.
+
 ## The models
 
 Each counter starts by learning for `warmup` samples, then gets a model. Both are constant space.
