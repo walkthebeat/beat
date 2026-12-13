@@ -714,6 +714,7 @@ async fn main() -> anyhow::Result<()> {
     }
     match argv.first().map(String::as_str) {
         Some("watch") => return watch_unit::run(&argv[1..]).await,
+        Some("watch-io") => return watch_unit::io(&argv[1..]),
         Some("watch-run") => return watch::run(&argv[1..]).await,
         _ => {}
     }

@@ -19,7 +19,9 @@
 //!   unit-memory  each interval, each system service's memory, in MiB: unit
 //!   io           each interval, each disk's reads and writes, in MiB a second: device
 //! The fields carry names and templates, never a value read from a file; what leaves is the engine's hit, which says
-//! where, when and by how much, with a template as its hash (`egress`). What the watcher's own children do is marked `own` and dropped by the engine.
+//! where, when and by how much, with a template as its hash (`egress`). What the watcher's own children do,
+//! and the sensor's units (`ours`: a question runs programs, and a check for secret files every few minutes is a new unit
+//! each time), is marked `own` and dropped by the engine.
 //!
 //! A source that ends, ends the watcher: one that went on without it would be quietly blind.
 //!
@@ -246,6 +248,16 @@ fn obs(t: u64, source: &str, fields: &[(&str, String)]) -> Observation {
     }
 }
 
+/// Whether a system unit is the sensor's: itself, or one it starts under a name of its own (runner.rs, capture.rs,
+/// watch_unit.rs). For names that systemd vouches for, of system units only: root alone can make one, and whoever is
+/// root can stop the sensor. Any user can give a unit of their own such a name, or write one into a log entry.
+fn ours(unit: &str) -> bool {
+    let Some(name) = unit.strip_suffix(".service") else { return false };
+    ["beat-sensor", "beat-watch", "beat-watch-exec"].contains(&name)
+        || ["beat-question-", "beat-secret-walk-", "beat-capture-"].iter().any(|p| name.strip_prefix(p)
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')))
+}
+
 const LEVELS: [&str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
 
 /// One journal entry (`journalctl -o json`): a `log` observation, and an `oom`, `login` or `unit-exit` one when the
@@ -269,6 +281,8 @@ fn journal_entry(line: &str, received: u64) -> Vec<Observation> {
     let level = field("PRIORITY").and_then(|p| p.parse::<usize>().ok()).and_then(|p| LEVELS.get(p).copied())
         .unwrap_or("info");
     let pid = field("_PID").unwrap_or_default();
+    // Written by one of the sensor's units, or by systemd (always process 1) about one.
+    let own = field("_SYSTEMD_UNIT").is_some_and(|u| ours(&u)) || (pid == "1" && field("UNIT").is_some_and(|u| ours(&u)));
     let mut out = vec![obs(t, "log", &[("unit", unit.clone()), ("level", level.into()),
                                        ("template", template(&message)), ("pid", pid)])];
     if kernel {
@@ -302,6 +316,7 @@ fn journal_entry(line: &str, received: u64) -> Vec<Observation> {
             out.push(obs(t, "unit-exit", &[("unit", subject), ("result", result)]));
         }
     }
+    out.iter_mut().for_each(|o| o.own = own);
     out
 }
 
@@ -373,9 +388,16 @@ fn exec_line(line: &str, t: u64) -> Vec<Observation> {
     let login = std::fs::read_to_string(format!("/proc/{pid}/loginuid")).ok()
         .and_then(|s| s.trim().parse::<u32>().ok()).filter(|&u| u != u32::MAX);
     let user = user_name(login.unwrap_or(uid));
-    let unit = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().map_or("-".into(), |c| unit_of(&c));
-    vec![obs(t, "exec", &[("program", program), ("user", user.clone()), ("unit", unit), ("who", user),
-                          ("pid", pid.to_string()), ("ppid", ppid.to_string())])]
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let unit = if cgroup.is_empty() { "-".into() } else { unit_of(&cgroup) };
+    let own = in_ours(&cgroup);
+    vec![Observation { own, ..obs(t, "exec", &[("program", program), ("user", user.clone()), ("unit", unit), ("who", user),
+                          ("pid", pid.to_string()), ("ppid", ppid.to_string())]) }]
+}
+
+/// Whether a process is in one of the sensor's units, from /proc/PID/cgroup.
+fn in_ours(cgroup: &str) -> bool {
+    cgroup.lines().find_map(|l| l.strip_prefix("0::/system.slice/")).and_then(|p| p.split('/').next()).is_some_and(ours)
 }
 
 /// A program's path, with a Nix store hash masked: an upgrade is not a new program.
@@ -485,6 +507,7 @@ fn disk_sectors(stats: &str, whole: impl Fn(&str) -> bool) -> BTreeMap<String, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[tokio::test]
     async fn long_lines_and_fields_are_cut() {
@@ -546,6 +569,27 @@ mod tests {
         assert!(exec_line("0     x                4243   1      -2 /nope  ...", 1).is_empty());
         assert_eq!(program_name("/nix/store/0123456789abcdefghijklmnopqrstuv-coreutils-9.5/bin/ls"),
                    "/nix/store/*-coreutils-9.5/bin/ls");
+    }
+
+    #[test]
+    fn what_the_sensor_does_is_its_own() {
+        for unit in ["beat-sensor.service", "beat-watch.service", "beat-question-2621-31.service", "beat-secret-walk-2621-19.service"] {
+            assert!(ours(unit), "{unit}");
+        }
+        for unit in ["beat-sensor-x.service", "beat-question-.service", "beat-question-miner.service", "beat-question-1.scope", "sshd.service"] {
+            assert!(!ours(unit), "{unit}");
+        }
+        let own = |e: Value| journal_entry(&e.to_string(), 0).iter().map(|o| o.own).collect::<Vec<_>>();
+        let walk = "beat-secret-walk-2621-19.service";
+        let said = format!("{walk}: Deactivated successfully.");
+        assert_eq!(own(json!({"_PID": "1", "_SYSTEMD_UNIT": "init.scope", "UNIT": walk, "MESSAGE": said})), [true, true]);
+        assert_eq!(own(json!({"_PID": "70", "_SYSTEMD_UNIT": "beat-sensor.service", "MESSAGE": "secret walk"})), [true]);
+        // A user's manager about a unit that a user named so, and a process that only says it is ours.
+        assert_eq!(own(json!({"_PID": "900", "_SYSTEMD_UNIT": "user@1000.service", "USER_UNIT": walk, "MESSAGE": said})), [false, false]);
+        assert_eq!(own(json!({"_PID": "901", "_SYSTEMD_UNIT": "cron.service", "UNIT": walk, "MESSAGE": said})), [false, false]);
+        assert_eq!(own(json!({"_PID": "902", "SYSLOG_IDENTIFIER": "beat-sensor.service", "MESSAGE": "x"})), [false]);
+        assert!(in_ours("0::/system.slice/beat-question-2621-31.service\n"));
+        assert!(!in_ours("0::/user.slice/user-1000.slice/user@1000.service/app.slice/beat-question-1-2.service\n"));
     }
 
     #[test]

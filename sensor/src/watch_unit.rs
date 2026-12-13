@@ -11,6 +11,9 @@
 //!                    follows log files), the limits of WATCH_LIMITS.
 //!   beat-watch-exec  execsnoop, only when the order watches `exec`. It needs CAP_PERFMON, which also reads any
 //!                    process's environment, so it is apart: its output is the watcher's stdin.
+//! Their streams are named pipes that the unit's own process opens (`beat-sensor watch-io`, then the program). Handing
+//! ours to systemd (`systemd-run --pipe`) fails where SELinux is enforcing: it does not let the bus carry a service's
+//! file descriptors, and the bus closes the connection.
 //! Neither can write to the host, open a connection or signal a process that is not its own user's. Their file system
 //! is empty but for programs, /proc, /sys, and what visible() binds.
 
@@ -18,9 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{bail, Context};
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
-use crate::runner::{bind_word, question_user, HARDENING, PRIVATE_NETWORK};
+use crate::runner::{bind_word, question_user, HARDENING, PRIVATE_NETWORK, RUN_DIR};
 
 const WATCH: &str = "beat-watch";
 const EXEC: &str = "beat-watch-exec";
@@ -94,19 +100,21 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     stop(&o.systemd).await; // one left by a `beat-sensor watch` that was killed
     let life = order.expires.saturating_sub(crate::unix_now() as u64) + GRACE_S;
     let hidden = hidden_dirs()?;
+    let pipes = Pipes::new(uid)?;
+    let between = match execsnoop {
+        Some(_) => Some(pipes.make("exec")?),
+        None => None,
+    };
     let mut exec = None;
-    let mut stdin = Stdio::null();
-    if let Some(p) = execsnoop {
-        let (read, write) = std::io::pipe()?;
+    if let (Some(p), Some(to)) = (&execsnoop, &between) {
         let mut props = exec_props(common(&user, life, &hidden, &o.unit_props));
-        props.extend(visible(&p)?);
-        exec = Some(unit(&o, EXEC, &props, &[&p.display().to_string(), "-U", "--max-args", "1"])
-            .stdin(Stdio::null()).stdout(write).spawn().context("starting execsnoop's unit")?);
-        stdin = read.into();
+        props.extend(visible(p)?);
+        let args = [&p.display().to_string(), "-U", "--max-args", "1"];
+        exec = Some(Unit::start(&o, &pipes, EXEC, props, &args, None, Out::Pipe(to), Box::new(tokio::io::stderr()))
+            .context("starting execsnoop's unit")?);
     }
     let mut props = watch_props(common(&user, life, &hidden, &o.unit_props), logs);
     let (me, order_file) = (std::env::current_exe()?, absolute(&o.order)?);
-    props.extend(visible(&me)?);
     props.push(format!("BindReadOnlyPaths={}", word(&order_file)?));
     let (journalctl, tail) = (in_real_dir(&o.journalctl)?, in_real_dir(&o.tail)?);
     let mut args = vec![me.display().to_string(), "watch-run".into(), "--order".into(), order_file.display().to_string(),
@@ -120,23 +128,176 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         args.extend(["--observations".into(), p.display().to_string()]);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut watcher = unit(&o, WATCH, &props, &args).stdin(stdin).spawn().context("starting the watcher's unit")?;
+    let mut watcher = Unit::start(&o, &pipes, WATCH, props, &args, between.as_deref(), Out::Copy(Box::new(tokio::io::stdout())),
+                                  Box::new(tokio::io::stderr())).context("starting the watcher's unit")?;
 
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    // execsnoop's end is the watcher's: it reads the end of its pipe. One that never opened the pipe leaves the watcher
+    // waiting for it, so the watcher is given a moment and no more.
+    let exec_ended = async {
+        match &mut exec {
+            Some(e) => e.run.wait().await,
+            None => std::future::pending().await,
+        }
+    };
+    let without_exec = async {
+        let s = exec_ended.await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        s
+    };
     let ended = tokio::select! {
-        status = watcher.wait() => Some(status?),
+        status = watcher.run.wait() => Some(("the watcher", status?)),
+        status = without_exec => Some(("execsnoop", status?)),
         _ = term.recv() => None,
         _ = int.recv() => None,
     };
     stop(&o.systemd).await;
-    if let Some(mut e) = exec {
-        let _ = e.wait().await;
+    watcher.finish().await?;
+    if let Some(e) = exec {
+        e.finish().await?;
     }
     match ended {
-        Some(s) if !s.success() => bail!("the watcher ended: {s}"),
+        Some((who, s)) if !s.success() || who == "execsnoop" => bail!("{who} ended: {s}"),
         _ => Ok(()),
     }
+}
+
+/// The named pipes of one `beat-sensor watch`, in a directory only root enters: a unit gets those it uses bound into its
+/// own file system, and no others. Gone with it.
+struct Pipes {
+    dir: PathBuf,
+    uid: u32,
+}
+
+impl Pipes {
+    fn new(uid: u32) -> anyhow::Result<Pipes> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = Path::new(RUN_DIR).join(format!("watch-{}", std::process::id()));
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| dir.display().to_string())?;
+        Ok(Pipes { dir, uid })
+    }
+
+    /// A pipe the units' user may open, in a directory of its own: what is bound is the directory.
+    fn make(&self, name: &str) -> anyhow::Result<PathBuf> {
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+        let dir = self.dir.join(name);
+        std::fs::DirBuilder::new().mode(0o755).create(&dir).with_context(|| dir.display().to_string())?;
+        let pipe = dir.join("pipe");
+        let path = std::ffi::CString::new(pipe.as_os_str().as_bytes())?;
+        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| pipe.display().to_string());
+        }
+        std::os::unix::fs::chown(&pipe, Some(self.uid), None)?;
+        Ok(pipe)
+    }
+}
+
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Where a unit's output goes: into another unit's pipe, or copied to a stream of ours.
+enum Out<'a> {
+    Pipe(&'a Path),
+    Copy(To),
+}
+type To = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// A unit under way: systemd-run waiting for it, and what copies its output.
+struct Unit {
+    run: Child,
+    copies: Vec<(pipe::Sender, JoinHandle<std::io::Result<()>>)>,
+}
+
+impl Unit {
+    /// Starts `argv` in a unit, with `stdin` (or nothing), `out` and `err` as its streams.
+    #[allow(clippy::too_many_arguments)]
+    fn start(o: &Options, pipes: &Pipes, name: &str, mut props: Vec<String>, argv: &[&str], stdin: Option<&Path>,
+             out: Out, err: To) -> anyhow::Result<Unit> {
+        let me = this_program()?;
+        let mut copies = Vec::new();
+        let err_pipe = pipes.make(&format!("{name}-err"))?;
+        copies.push(copy(&err_pipe, err)?);
+        let out_pipe = match out {
+            Out::Pipe(p) => p.to_path_buf(),
+            Out::Copy(w) => {
+                let p = pipes.make(&format!("{name}-out"))?;
+                copies.push(copy(&p, w)?);
+                p
+            }
+        };
+        let mut args = vec![me.display().to_string(), "watch-io".into(), out_pipe.display().to_string(), err_pipe.display().to_string(),
+                            stdin.map_or("-".into(), |p| p.display().to_string())];
+        args.extend(argv.iter().map(|a| a.to_string()));
+        props.extend(visible(&me)?);
+        for p in [Some(out_pipe.as_path()), Some(&err_pipe), stdin].into_iter().flatten() {
+            props.push(format!("BindReadOnlyPaths={}", word(p.parent().expect("made by Pipes"))?));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(Unit { run: unit(o, name, &props, &args).stdin(Stdio::null()).spawn()?, copies })
+    }
+
+    /// Waits for the unit's end, and for the last of its output.
+    async fn finish(mut self) -> anyhow::Result<std::process::ExitStatus> {
+        let status = self.run.wait().await?;
+        for (hold, task) in self.copies {
+            drop(hold); // the last writer: the copy reads what is left, then the end
+            task.await??;
+        }
+        Ok(status)
+    }
+}
+
+#[cfg(not(test))]
+fn this_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+/// A test is another program: the sensor that cargo built is two directories up from it.
+#[cfg(test)]
+fn this_program() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.parent().and_then(Path::parent).expect("target/debug/deps").join("beat-sensor"))
+}
+
+/// Copies a pipe to `to` as it comes. The sender is held so that the pipe has no end before the unit has opened it.
+fn copy(from: &Path, mut to: To) -> anyhow::Result<(pipe::Sender, JoinHandle<std::io::Result<()>>)> {
+    let mut read = pipe::OpenOptions::new().open_receiver(from)?;
+    let hold = pipe::OpenOptions::new().open_sender(from)?;
+    Ok((hold, tokio::spawn(async move {
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            let n = read.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            to.write_all(&buf[..n]).await?;
+            to.flush().await?;
+        }
+    })))
+}
+
+/// `beat-sensor watch-io OUT ERR IN PROGRAM [ARGS]`, inside a unit: opens the pipes as this process's streams, and
+/// becomes the program. IN is `-` for none. Opening IN or a pipe to another unit waits for its other end.
+pub fn io(argv: &[String]) -> anyhow::Result<()> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let [out, err, stdin, program, args @ ..] = argv else { bail!("watch-io OUT ERR IN PROGRAM [ARGS]") };
+    let take = |path: &str, fd: i32| -> anyhow::Result<()> {
+        let f = if fd == 0 { std::fs::File::open(path) } else { std::fs::OpenOptions::new().write(true).open(path) }
+            .with_context(|| format!("opening {path}"))?;
+        if unsafe { libc::dup2(f.as_raw_fd(), fd) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("dup2");
+        }
+        Ok(())
+    };
+    take(err, 2)?;
+    take(out, 1)?;
+    if stdin != "-" {
+        take(stdin, 0)?;
+    }
+    Err(std::process::Command::new(program).args(args).exec()).with_context(|| program.clone())
 }
 
 /// Stops both units, and waits until systemd has forgotten them: their names are free only then.
@@ -157,10 +318,10 @@ pub async fn stop(systemd: &Path) {
     }
 }
 
-/// systemd-run for one unit, with its standard streams ours.
+/// systemd-run for one unit, waiting for its end.
 fn unit(o: &Options, name: &str, props: &[String], argv: &[&str]) -> Command {
     let mut c = Command::new(o.systemd.join("systemd-run"));
-    c.args(["--quiet", "--pipe", "--wait", "--collect", "--service-type=exec", "--unit", name]);
+    c.args(["--quiet", "--wait", "--collect", "--service-type=exec", "--unit", name]);
     // Its threads by the host's CPUs would be more than TasksMax on a large host.
     c.args(["-E", "LANG=C.UTF-8", "-E", "TOKIO_WORKER_THREADS=2"]);
     for p in props {
@@ -386,9 +547,19 @@ for n, f in [
             println!("{text}{}", String::from_utf8_lossy(&out.stderr));
             text.lines().map(|l| (l.split(' ').next().unwrap().to_string(), l.ends_with(" ok"))).collect()
         };
+        // Run as the watcher is, its output read through the pipes.
         let got = |props: Vec<String>| {
-            let mut c = unit(&o, &format!("beat-watch-test-{me}"), &props, &["/usr/bin/python3", "-c", &script]);
-            async move { c.stdin(Stdio::null()).output().await.unwrap() }
+            let pipes = Pipes::new(uid).unwrap();
+            let files = ["out", "err"].map(|n| dir.join(n));
+            let [out, err] = files.clone().map(|f| tokio::fs::File::from_std(std::fs::File::create(f).unwrap()));
+            let u = Unit::start(&o, &pipes, &format!("beat-watch-test-{me}"), props, &["/usr/bin/python3", "-c", &script], None,
+                                Out::Copy(Box::new(out)), Box::new(err)).unwrap();
+            async move {
+                let status = u.finish().await.unwrap();
+                drop(pipes);
+                let [stdout, stderr] = files.map(|f| std::fs::read(f).unwrap());
+                std::process::Output { status, stdout, stderr }
+            }
         };
         println!("-- as root, outside");
         let outside = tried(std::process::Command::new("/usr/bin/python3").args(["-c", &script]).output().unwrap());
