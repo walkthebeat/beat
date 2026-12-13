@@ -250,3 +250,23 @@ def test_the_root_line_goes_through_a_password_manager_and_back(tmp_path, monkey
                 "beat-org-root:x:not base64!", "other:x:" + seal.b64(bytes(32))):
         with pytest.raises(seal.Refused, match="not an org root"):
             seal.parse_root(bad)
+
+
+def test_an_order_and_its_hits():
+    """The order a member signs and a collector countersigns, and the hits a sensor seals: sensor/src/orders.rs takes
+    the same order and seals under the same rule."""
+    o, s, c = V["order"], V["sealed"], V["credential"]
+    payload = o["payload"].encode()
+    root = seal.signing_key(seal.unb64(V["seed"])).public_key()
+    member = seal.check_credential(o["headers"]["Beat-Cred"], {"r1": root}, now=c["now"])
+    seal.verify(member["public"], "order", o["headers"], payload, "order")
+    seal.verify(root, "order", o["headers"], payload, "order", seal.COUNTERSIGNATURE)
+    with pytest.raises(seal.Refused):  # a question's signature is not an order's
+        seal.verify(member["public"], "ask", o["headers"], payload, "order")
+    h = V["sealed_hits"]
+    sk = x25519.X25519PrivateKey.from_private_bytes(seal.unb64(s["private"]))
+    sealed = seal.unb64(h["sealed"])
+    assert seal.open_sealed(sk, h["of"], h["target"], sealed, "hits").decode() == h["plaintext"]
+    for of, target, what in [(h["of"], "a", "answer"), (h["of"], "b", "hits"), ("1", "a", "hits")]:
+        with pytest.raises(seal.Refused):
+            seal.open_sealed(sk, of, target, sealed, what)

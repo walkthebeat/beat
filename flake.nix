@@ -114,6 +114,7 @@
             --bpf-tools ${libbpfTools}/bin --tcpdump ${pkgs.tcpdump}/bin/tcpdump --question-user beat-question \\
             --placeholders $out/share/beat-sensor/placeholders \\
             --key /var/lib/beat-sensor/keys/sensor.key --roots /etc/beat-sensor/roots --deny /var/lib/beat-sensor/state/deny.json \\
+            --order /var/lib/beat-sensor/state/order.json --tail ${pkgs.coreutils}/bin/tail \\
             --collector-keys /etc/beat-sensor/collectors \\
             \''${BEAT_IMAGE:+--unit-property "MountImages=\$BEAT_IMAGE:/nix/store"}  # installed from the image (M16)
           EOF

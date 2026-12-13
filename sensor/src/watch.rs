@@ -5,8 +5,7 @@
 //! `beat-sensor watch` starts it in its sandbox (watch_unit.rs); it is not for running by hand. Hits go to stdout, one
 //! JSON line each (norm's `Hit`). With `--exec`, execsnoop's lines come in on stdin, from a unit of its own. With
 //! `--observations`, everything it saw is appended to FILE too, one JSON line each, so a real host can be replayed
-//! through norm offline (`norm/examples/run.rs`). Not started by the sensor yet, and nothing goes on the bus: that is
-//! the next step.
+//! through norm offline (`norm/examples/run.rs`). The sensor starts it for the order it holds and sends the hits (orders.rs).
 //!
 //! Sources, each observation tagged with the source's name, which is what an order's watchpoints name:
 //!   log          every journal entry: unit, level, template (each token holding a digit, and quoted text, masked)
@@ -58,6 +57,9 @@ const FIELD_MAX: usize = 256;
 /// A source's line longer than this is cut, for the same reason.
 const LINE_MAX: usize = 64 << 10;
 
+/// How the line starts that says the watcher is up: the sensor waits for it (orders.rs).
+pub const STARTED: &str = "watch: order";
+
 /// The order in a file, when it is one this sensor runs.
 pub fn read_order(path: &Path) -> anyhow::Result<Order> {
     let order: Order = serde_json::from_str(&std::fs::read_to_string(path)
@@ -84,7 +86,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let order = read_order(&order_path.context("--order is required")?)?; // again: this process trusts only itself
     let (version, expires, step) = (order.version, order.expires, order.settings.interval_s);
     let logs = order.logs.clone();
-    eprintln!("watch: order {version} of {} with {} watchpoints, interval {step} s, until {expires}", order.owner, order.watchpoints.len());
+    eprintln!("{STARTED} {version} of {} with {} watchpoints, interval {step} s, until {expires}", order.owner, order.watchpoints.len());
     let mut engine = Engine::new(order);
     let mut quota = Quota::new(Bounds::SENSOR.hits_per_hour);
 
@@ -125,7 +127,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let mut close = (now() / step + 1) * step;
     loop {
         if now() >= expires {
-            eprintln!("watch: order {version} has expired");
+            eprintln!("watch: the order {version} has expired");
             return Ok(());
         }
         let wait = Duration::from_secs(close.min(expires).saturating_sub(now()));
@@ -215,7 +217,7 @@ async fn lines(from: impl AsyncRead + Unpin, name: String, tx: mpsc::Sender<Obse
 }
 
 /// The next line, its first LINE_MAX bytes; None at the end.
-async fn next_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+pub async fn next_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = Vec::new();
     let mut any = false;
     loop {
