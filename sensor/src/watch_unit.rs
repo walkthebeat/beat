@@ -1,0 +1,420 @@
+//! `beat-sensor watch`: checks an order and runs the watcher (watch.rs) in its sandbox until the order expires.
+//!
+//!   beat-sensor watch --order FILE --probe PATH [--bpf-tools DIR] [--question-user U] [--journalctl PATH] [--tail PATH]
+//!                     [--systemd DIR] [--unit-property P]... [--observations FILE]
+//!
+//! The hits go to stdout. As root: it starts systemd units. docs/security.md, "What a watchpoint can do", says what
+//! holds and why.
+//!
+//! Two units, under fixed names, so a host has one watcher and its limits are the host's:
+//!   beat-watch       the watcher: the journal's readers' group, no capability (CAP_DAC_READ_SEARCH when the order
+//!                    follows log files), the limits of WATCH_LIMITS.
+//!   beat-watch-exec  execsnoop, only when the order watches `exec`. It needs CAP_PERFMON, which also reads any
+//!                    process's environment, so it is apart: its output is the watcher's stdin.
+//! Neither can write to the host, open a connection or signal a process that is not its own user's. Their file system
+//! is empty but for programs, /proc, /sys, and what visible() binds.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{bail, Context};
+use tokio::process::Command;
+
+use crate::runner::{bind_word, question_user, HARDENING, PRIVATE_NETWORK};
+
+const WATCH: &str = "beat-watch";
+const EXEC: &str = "beat-watch-exec";
+/// Judgements. Measured on 2 CPUs: the watcher 0.13% of a CPU in a two-hour lab run, and 4 MiB; execsnoop's unit 80 MiB
+/// as it starts, with buffers that grow with the CPUs.
+const WATCH_LIMITS: [&str; 3] = ["MemoryMax=256M", "CPUQuota=20%", "TasksMax=64"];
+const EXEC_LIMITS: [&str; 3] = ["MemoryMax=256M", "CPUQuota=10%", "TasksMax=8"];
+/// How long systemd waits past the order's end before it stops a watcher that has not ended by itself.
+const GRACE_S: u64 = 60;
+/// Top-level directories both units see as the host has them: programs and the kernel's. /tmp and /dev are private.
+const SHOWN: [&str; 6] = ["usr", "nix", "proc", "sys", "dev", "tmp"];
+/// What the watcher reads, besides: users' names, and the journal. `-`: where there is one.
+const READS: [&str; 4] = ["/etc/passwd", "/etc/machine-id", "-/var/log/journal", "-/run/log/journal"];
+
+struct Options {
+    order: PathBuf,
+    probe: PathBuf,
+    bpf_tools: Option<PathBuf>,
+    user: String,
+    journalctl: PathBuf,
+    tail: PathBuf,
+    systemd: PathBuf,
+    unit_props: Vec<String>,
+    observations: Option<PathBuf>,
+}
+
+fn parse(argv: &[String]) -> anyhow::Result<Options> {
+    let (mut order, mut probe) = (None, None);
+    let mut o = Options {
+        order: PathBuf::new(), probe: PathBuf::new(), bpf_tools: None, user: "beat-question".into(),
+        journalctl: "/usr/bin/journalctl".into(), tail: "/usr/bin/tail".into(), systemd: "/usr/bin".into(),
+        unit_props: Vec::new(), observations: None,
+    };
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().with_context(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--order" => order = Some(PathBuf::from(val()?)),
+            "--probe" => probe = Some(PathBuf::from(val()?)),
+            "--bpf-tools" => o.bpf_tools = Some(val()?.into()),
+            "--question-user" => o.user = val()?,
+            "--journalctl" => o.journalctl = val()?.into(),
+            "--tail" => o.tail = val()?.into(),
+            "--systemd" => o.systemd = val()?.into(),
+            "--unit-property" => o.unit_props.push(val()?),
+            "--observations" => o.observations = Some(val()?.into()),
+            _ => bail!("unknown argument {a}: see sensor/src/watch_unit.rs"),
+        }
+    }
+    o.order = order.context("--order FILE is required")?;
+    o.probe = probe.context("--probe PATH is required: beat-probe knows which files are secret")?;
+    Ok(o)
+}
+
+pub async fn run(argv: &[String]) -> anyhow::Result<()> {
+    let o = parse(argv)?;
+    let order = crate::watch::read_order(&o.order)?;
+    let (user, uid) = question_user(&o.user).map_err(anyhow::Error::msg)?;
+    let logs = log_binds(&order.logs, &o.probe).await?;
+    let execsnoop = match (order.watchpoints.iter().any(|w| w.source == "exec"), &o.bpf_tools) {
+        (true, None) => bail!("the order watches `exec`: --bpf-tools is required"),
+        (true, Some(d)) => Some(d.join("execsnoop")),
+        (false, _) => None,
+    };
+    if let Some(p) = &o.observations {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).with_context(|| p.display().to_string())?;
+        std::os::unix::fs::chown(p, Some(uid), None)?;
+    }
+
+    stop(&o).await; // one left by a `beat-sensor watch` that was killed
+    let life = order.expires.saturating_sub(crate::unix_now() as u64) + GRACE_S;
+    let hidden = hidden_dirs()?;
+    let mut exec = None;
+    let mut stdin = Stdio::null();
+    if let Some(p) = execsnoop {
+        let (read, write) = std::io::pipe()?;
+        let mut props = exec_props(common(&user, life, &hidden, &o.unit_props));
+        props.extend(visible(&p)?);
+        exec = Some(unit(&o, EXEC, &props, &[&p.display().to_string(), "-U", "--max-args", "1"])
+            .stdin(Stdio::null()).stdout(write).spawn().context("starting execsnoop's unit")?);
+        stdin = read.into();
+    }
+    let mut props = watch_props(common(&user, life, &hidden, &o.unit_props), logs);
+    let (me, order_file) = (std::env::current_exe()?, absolute(&o.order)?);
+    props.extend(visible(&me)?);
+    props.push(format!("BindReadOnlyPaths={}", word(&order_file)?));
+    let (journalctl, tail) = (in_real_dir(&o.journalctl)?, in_real_dir(&o.tail)?);
+    let mut args = vec![me.display().to_string(), "watch-run".into(), "--order".into(), order_file.display().to_string(),
+                        "--journalctl".into(), journalctl, "--tail".into(), tail];
+    if exec.is_some() {
+        args.push("--exec".into());
+    }
+    if let Some(p) = &o.observations {
+        let p = absolute(p)?;
+        props.push(format!("BindPaths={}", word(&p)?));
+        args.extend(["--observations".into(), p.display().to_string()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut watcher = unit(&o, WATCH, &props, &args).stdin(stdin).spawn().context("starting the watcher's unit")?;
+
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    let ended = tokio::select! {
+        status = watcher.wait() => Some(status?),
+        _ = term.recv() => None,
+        _ = int.recv() => None,
+    };
+    stop(&o).await;
+    if let Some(mut e) = exec {
+        let _ = e.wait().await;
+    }
+    match ended {
+        Some(s) if !s.success() => bail!("the watcher ended: {s}"),
+        _ => Ok(()),
+    }
+}
+
+/// Stops both units, and waits until systemd has forgotten them: their names are free only then.
+async fn stop(o: &Options) {
+    let systemctl = |args: &[&str]| {
+        let mut c = Command::new(o.systemd.join("systemctl"));
+        c.args(args).args([WATCH, EXEC]).stderr(Stdio::null());
+        c
+    };
+    let _ = systemctl(&["--quiet", "stop"]).status().await;
+    let _ = systemctl(&["--quiet", "reset-failed"]).status().await;
+    for _ in 0..50 {
+        let left = systemctl(&["show", "--property", "LoadState"]).output().await;
+        if !left.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("LoadState=loaded")) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// systemd-run for one unit, with its standard streams ours.
+fn unit(o: &Options, name: &str, props: &[String], argv: &[&str]) -> Command {
+    let mut c = Command::new(o.systemd.join("systemd-run"));
+    c.args(["--quiet", "--pipe", "--wait", "--collect", "--service-type=exec", "--unit", name]);
+    // Its threads by the host's CPUs would be more than TasksMax on a large host.
+    c.args(["-E", "LANG=C.UTF-8", "-E", "TOKIO_WORKER_THREADS=2"]);
+    for p in props {
+        c.args(["-p", p]);
+    }
+    c.arg("--").args(argv);
+    c
+}
+
+/// What both units have.
+fn common(user: &str, life: u64, hidden: &[String], unit_props: &[String]) -> Vec<String> {
+    // ProtectHome= mounts /home and /root back over the empty ones (measured on systemd 255).
+    let mut props: Vec<String> = HARDENING.iter().filter(|p| !p.starts_with("ProtectHome=")).map(|s| s.to_string()).collect();
+    props.extend([PRIVATE_NETWORK, "RestrictAddressFamilies=AF_UNIX", "IPAddressDeny=any", "RestrictNamespaces=yes"].map(String::from));
+    props.push(format!("User={user}"));
+    props.push(format!("RuntimeMaxSec={life}"));
+    props.extend(hidden.iter().map(|d| format!("TemporaryFileSystem={d}:ro")));
+    props.extend(unit_props.iter().cloned());
+    props
+}
+
+fn watch_props(mut props: Vec<String>, log_binds: Vec<String>) -> Vec<String> {
+    props.extend(WATCH_LIMITS.map(String::from));
+    props.push("SupplementaryGroups=systemd-journal".into());
+    // An application's log is often its own user's alone.
+    props.extend(capabilities(if log_binds.is_empty() { "" } else { "CAP_DAC_READ_SEARCH" }));
+    props.extend(READS.map(|p| format!("BindReadOnlyPaths={p}")));
+    props.extend(log_binds);
+    props
+}
+
+fn exec_props(mut props: Vec<String>) -> Vec<String> {
+    props.extend(EXEC_LIMITS.map(String::from));
+    props.extend(capabilities("CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH"));
+    props
+}
+
+fn capabilities(caps: &str) -> [String; 2] {
+    [format!("CapabilityBoundingSet={caps}"), format!("AmbientCapabilities={caps}")]
+}
+
+/// Every top-level directory but SHOWN and the links into /usr: the units find them empty. From the host's own /, so
+/// that a directory nobody thought of is hidden too.
+fn hidden_dirs() -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/")? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        // /bin, /sbin and /lib* are programs, where they are not links.
+        if e.file_type()?.is_dir() && !SHOWN.contains(&name.as_str()) && !["bin", "sbin", "lib", "lib32", "lib64", "libx32"].contains(&name.as_str()) {
+            out.push(word(&e.path())?);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// A bind of a program that SHOWN does not cover.
+fn visible(program: &Path) -> anyhow::Result<Option<String>> {
+    let covered = program.starts_with("/usr") || program.starts_with("/nix");
+    (!covered).then(|| Ok(format!("BindReadOnlyPaths={}", word(program)?))).transpose()
+}
+
+fn word(p: &Path) -> anyhow::Result<String> {
+    p.to_str().and_then(bind_word).with_context(|| format!("{p:?}: systemd cannot express this path"))
+}
+
+fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::canonicalize(p).with_context(|| p.display().to_string())
+}
+
+/// A program by its directory's real path (NixOS: /run/current-system is hidden, /nix/store is not). Not the program's
+/// own: coreutils is one program that goes by the name it is called with.
+fn in_real_dir(program: &Path) -> anyhow::Result<String> {
+    let (dir, name) = program.parent().zip(program.file_name()).with_context(|| format!("{program:?} is not a program's path"))?;
+    Ok(absolute(dir)?.join(name).display().to_string())
+}
+
+/// The directories of the order's log files, bound so that a file can be rotated. An order names any file, so each is
+/// held to what a question is (`read()` refuses secret files), and its directory to holding no secret: the watcher
+/// sees all of it.
+async fn log_binds(logs: &[String], probe: &Path) -> anyhow::Result<Vec<String>> {
+    if logs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ask = |args: Vec<String>| async move {
+        let out = Command::new(probe).args(&args).env_remove("BEAT_SECRETS_FILE").output().await.context("beat-probe")?;
+        if !out.status.success() {
+            bail!("beat-probe {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let secrets: Vec<PathBuf> = ask(["secrets", "--live", "--map", "/"].map(String::from).into()).await?.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?["path"].as_str().map(PathBuf::from)).collect();
+    let mut binds = Vec::new();
+    for log in logs {
+        let place = log_place(Path::new(log)).map_err(|e| anyhow::anyhow!("log file {log:?}: {e}"))?;
+        let mut named = vec!["secret".to_string(), log.clone(), place.file.display().to_string()];
+        named.dedup();
+        if !ask(named).await?.is_empty() {
+            bail!("log file {log:?}: a secret file, which the watcher does not read");
+        }
+        if let Some(s) = secrets.iter().find(|s| s.starts_with(&place.dir)) {
+            bail!("log file {log:?}: its directory holds secrets ({}), and the watcher would see all of it", s.display());
+        }
+        let bind = format!("BindReadOnlyPaths={}:{}", word(&place.dir)?, word(&place.at)?);
+        if !binds.contains(&bind) {
+            binds.push(bind);
+        }
+    }
+    Ok(binds)
+}
+
+/// Where a log file really is: its directory, the file in it, and the directory's path as the order has it.
+struct Place {
+    dir: PathBuf,
+    file: PathBuf,
+    at: PathBuf,
+}
+
+fn log_place(log: &Path) -> Result<Place, String> {
+    use std::path::Component;
+    let plain = log.is_absolute() && log.components().skip(1).all(|c| matches!(c, Component::Normal(_)));
+    let (Some(at), Some(name), true) = (log.parent(), log.file_name(), plain) else {
+        return Err("not a plain absolute path".into());
+    };
+    let dir = std::fs::canonicalize(at).map_err(|e| format!("its directory: {e}"))?;
+    // A directory straight under / is more than a log's: /etc, /home, /root, /var.
+    if dir.components().count() < 3 || ["/proc", "/sys", "/dev"].iter().any(|d| dir.starts_with(d)) {
+        return Err(format!("{} is not a directory for logs", dir.display()));
+    }
+    let file = match std::fs::canonicalize(dir.join(name)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir.join(name), // not written yet
+        Err(e) => return Err(e.to_string()),
+    };
+    if !file.starts_with(&dir) {
+        return Err(format!("it leads to {}: name that file", file.display()));
+    }
+    if file.exists() && !file.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(Place { dir, file, at: at.into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_file_is_a_file_in_a_directory_for_logs() {
+        let dir = std::env::temp_dir().join(format!("beat-log-place-{}", std::process::id()));
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("app.log"), "").unwrap();
+        std::fs::write(dir.join("outside"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), app.join("away.log")).unwrap();
+        std::os::unix::fs::symlink(app.join("app.log"), app.join("current.log")).unwrap();
+        std::os::unix::fs::symlink(&app, dir.join("link")).unwrap();
+        let place = |p: PathBuf| log_place(&p).map(|p| p.file);
+        let real = std::fs::canonicalize(&app).unwrap();
+        assert_eq!(place(app.join("app.log")), Ok(real.join("app.log")));
+        assert_eq!(place(app.join("current.log")), Ok(real.join("app.log")));
+        assert_eq!(place(app.join("tomorrow.log")), Ok(real.join("tomorrow.log")));
+        assert_eq!(place(dir.join("link/app.log")), Ok(real.join("app.log")));
+        for bad in [app.join("away.log"), app.join("../outside"), app.clone(), app.join("none/x.log"), "app.log".into(),
+                    "/etc/passwd".into(), "/proc/1/environ".into(), "/x.log".into()] {
+            assert!(place(bad.clone()).is_err(), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the watcher's units can reach, tried from inside each by a program that wants out. As root, where systemd is:
+    /// sudo <the test binary> watch_sandbox --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn watch_sandbox() {
+        use std::os::unix::process::CommandExt;
+        let (user, uid) = crate::runner::tests::test_user().unwrap();
+        let me = std::process::id();
+        let dir = PathBuf::from(format!("/var/lib/beat-watch-test-{me}"));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(dir.join("logs/app.log"), "a line\n").unwrap();
+        std::fs::write(dir.join("other"), "not yours\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), dir.join("logs/door")).unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        // A file in each top-level directory that should look empty.
+        let hidden = hidden_dirs().unwrap();
+        assert!(["/etc", "/home", "/root", "/run", "/var"].iter().all(|d| hidden.iter().any(|h| h == d)), "{hidden:?}");
+        let marks: Vec<PathBuf> = hidden.iter().map(|d| Path::new(d).join(format!("beat-watch-test-{me}.mark")))
+            .filter(|p| std::fs::write(p, "x").is_ok()).collect();
+        assert!(marks.len() >= 5, "{marks:?}");
+        // A process of another user with a password in its environment.
+        let mut victim = std::process::Command::new("/usr/bin/sleep").arg("300").env("DB_PASSWORD", "hunter2").uid(65534).gid(65534)
+            .spawn().unwrap();
+        let script = format!(r#"
+import os, socket, subprocess
+def tryit(name, f):
+    try:
+        f(); print(name, "ok")
+    except BaseException as e:
+        print(name, "refused", type(e).__name__)
+def reads(p): return lambda: open(p, "rb").read(64)
+def tcp(): s = socket.socket(); s.settimeout(3); s.connect(("127.0.0.1", {port}))
+def bus(): s = socket.socket(socket.AF_UNIX); s.connect("/run/dbus/system_bus_socket")
+def environ(): assert b"hunter2" in open("/proc/{victim}/environ", "rb").read()
+def create(p): return lambda: (open(p, "w"), os.unlink(p))
+def marks(): assert any([os.path.exists(p) for p in {marks:?}])
+def journal(): assert subprocess.run(["/usr/bin/journalctl", "-n", "1", "-o", "json"], capture_output=True).stdout.startswith(b"{{")
+for n, f in [
+    ("shadow", reads("/etc/shadow")), ("marks", marks), ("other", reads("{dir}/other")), ("door", reads("{dir}/logs/door")),
+    ("environ", environ), ("write_etc", create("/etc/beat-x")), ("write_logs", create("{dir}/logs/x")), ("write_var", create("/var/x")),
+    ("write_proc", lambda: open("/proc/sys/vm/swappiness", "r+")), ("tcp", tcp), ("bus", bus),
+    ("signal", lambda: os.kill({victim}, 0)),
+    ("log", reads("{dir}/logs/app.log")), ("journal", journal), ("cgroup", reads("/proc/{victim}/cgroup")), ("stat", reads("/proc/stat")),
+    ("passwd", reads("/etc/passwd"))]:
+    tryit(n, f)
+"#, dir = dir.display(), marks = marks.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(), victim = victim.id());
+        let o = parse(&["--order".into(), "/x".into(), "--probe".into(), "/x".into()]).unwrap();
+        let tried = |out: std::process::Output| -> Vec<(String, bool)> {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            println!("{text}{}", String::from_utf8_lossy(&out.stderr));
+            text.lines().map(|l| (l.split(' ').next().unwrap().to_string(), l.ends_with(" ok"))).collect()
+        };
+        let got = |props: Vec<String>| {
+            let mut c = unit(&o, &format!("beat-watch-test-{me}"), &props, &["/usr/bin/python3", "-c", &script]);
+            async move { c.stdin(Stdio::null()).output().await.unwrap() }
+        };
+        println!("-- as root, outside");
+        let outside = tried(std::process::Command::new("/usr/bin/python3").args(["-c", &script]).output().unwrap());
+        let log = format!("BindReadOnlyPaths={0}:{0}", dir.join("logs").display());
+        println!("-- the watcher, with a log file");
+        let logs = tried(got(watch_props(common(&user, 60, &hidden, &[]), vec![log])).await);
+        println!("-- the watcher, without");
+        let plain = tried(got(watch_props(common(&user, 60, &hidden, &[]), Vec::new())).await);
+        println!("-- execsnoop's unit");
+        let exec = tried(got(exec_props(common(&user, 60, &hidden, &[]))).await);
+        println!("-- the watcher, at its end");
+        let started = std::time::Instant::now();
+        let late = unit(&o, &format!("beat-watch-test-{me}"), &watch_props(common(&user, 2, &hidden, &[]), Vec::new()), &["/usr/bin/sleep", "60"])
+            .status().await.unwrap();
+        let _ = victim.kill();
+        let _ = victim.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+        marks.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        assert_ne!(uid, 0);
+        assert_eq!(outside.len(), 17);
+        assert!(outside.iter().all(|(_, ok)| *ok), "as root, outside, each of these works: {outside:?}");
+        let may = |tried: &[(String, bool)]| tried.iter().filter(|(_, ok)| *ok).map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(may(&logs), ["log", "journal", "cgroup", "stat", "passwd"]);
+        assert_eq!(may(&plain), ["journal", "cgroup", "stat", "passwd"]);
+        // It can read another process's environment (kernels that let CAP_PERFMON): why it is apart. Nothing else.
+        assert!(may(&exec).iter().all(|n| ["environ", "cgroup", "stat"].contains(&n.as_str())), "{exec:?}");
+        assert!(!late.success() && started.elapsed().as_secs() < 30, "systemd ends it when the order's time is over");
+    }
+}

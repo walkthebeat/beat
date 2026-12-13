@@ -26,6 +26,8 @@
 //!       sensor reads outside its sandbox, to hide those files and pass their metadata in (BEAT_SECRETS_FILE). --live: the
 //!       fixed paths and single-level globs, cheap, for every question. --walk: the recursive patterns, in the background
 //!       (scan.rs). A last line {"scan": ...} says what was left out.
+//!   beat-probe secret PATH...
+//!       Prints those of the paths that the secret patterns name (the sensor's watcher asks before it follows a log).
 //!   beat-probe pcap FILE [--view packets|flows|dns|tls] [--key F]... [--filter F=V]... [--sum F]... [--hist F]
 //!                   [--top N] [--examples N] [--seconds S]
 //!       Reduces a recorded capture (classic pcap, as tcpdump -w writes it; FILE may be `-`) as capture() will on the
@@ -193,6 +195,14 @@ fn real_main(argv: &[String]) -> anyhow::Result<ExitCode> {
             let t = tools.ok_or_else(|| anyhow::anyhow!("tools needs --tools DIR"))?;
             for (name, sha) in t.manifest() {
                 println!("{name}\t{sha}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "secret" => {
+            let host = LocalHost::new(LocalConfig { root: a.root.clone(), maps: a.maps.clone(), tools: None,
+                limits: ToolLimits::default(), osqueryi: None, journalctl: None, bpf_tools: None })?;
+            for p in a.files.iter().filter(|p| host.is_secret(p)) {
+                println!("{p}");
             }
             Ok(ExitCode::SUCCESS)
         }

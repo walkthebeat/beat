@@ -8,6 +8,7 @@
 
 use std::io::{BufRead, Write};
 
+use norm::bounds::{Bounds, Quota};
 use norm::{Engine, Observation, Order};
 
 fn main() {
@@ -18,7 +19,9 @@ fn main() {
     };
     let order: Order = serde_json::from_str(&std::fs::read_to_string(order).expect("order")).expect("an order");
     let step = order.settings.interval_s;
+    let version = order.version;
     let mut engine = Engine::new(order);
+    let mut quota = Quota::new(Bounds::SENSOR.hits_per_hour); // as the sensor's watcher has it
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut emit = |hits: Vec<norm::Hit>| {
         for r in hits {
@@ -35,12 +38,13 @@ fn main() {
         let obs: Observation = serde_json::from_str(&line).expect("an observation");
         let next = close.get_or_insert((obs.t / step + 1) * step);
         while obs.t >= *next {
-            emit(engine.interval(*next));
+            emit(quota.pass(engine.interval(*next)));
+            emit(quota.interval(version, *next));
             *next += step;
         }
-        emit(engine.observe(&obs));
+        emit(quota.pass(engine.observe(&obs)));
     }
     if let Some(next) = close {
-        emit(engine.interval(next));
+        emit(quota.pass(engine.interval(next)));
     }
 }

@@ -1,16 +1,16 @@
 //! The watcher: runs standing orders on the host's own sources with norm's engine and writes the hits.
 //!
-//!   beat-sensor watch --order FILE [--log FILE]... [--journalctl PATH] [--bpf-tools DIR]
-//!                     [--observations FILE]
+//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--observations FILE]
 //!
-//! Hits go to stdout, one JSON line each (norm's `Hit`). With `--observations`, everything it saw is appended to FILE
-//! too, one JSON line each, so a real host can be replayed through norm offline (`norm/examples/run.rs`). Runs as
-//! root: execsnoop needs CAP_BPF and CAP_PERFMON, and the journal its readers' group. Not started by the sensor yet,
-//! and nothing goes on the bus: that is the next step.
+//! `beat-sensor watch` starts it in its sandbox (watch_unit.rs); it is not for running by hand. Hits go to stdout, one
+//! JSON line each (norm's `Hit`). With `--exec`, execsnoop's lines come in on stdin, from a unit of its own. With
+//! `--observations`, everything it saw is appended to FILE too, one JSON line each, so a real host can be replayed
+//! through norm offline (`norm/examples/run.rs`). Not started by the sensor yet, and nothing goes on the bus: that is
+//! the next step.
 //!
 //! Sources, each observation tagged with the source's name, which is what an order's watchpoints name:
 //!   log          every journal entry: unit, level, template (each token holding a digit, and quoted text, masked)
-//!                each `--log FILE` too, followed across rotation: unit is its path, level the first level named
+//!                each log file the order names too, followed across rotation: unit is its path, level the first level named
 //!   oom          the kernel killing a process for memory: process
 //!   login        sshd accepting a login: user, method, from
 //!   unit-exit    systemd's word on a unit's main process: unit, result
@@ -22,81 +22,97 @@
 //! The fields carry names and templates, never a value read from a file; what leaves is the engine's hit, which says
 //! where, when and by how much, with a template as its hash (`egress`). What the watcher's own children do is marked `own` and dropped by the engine.
 //!
+//! A source that ends, ends the watcher: one that went on without it would be quietly blind.
+//!
 //! Model state is not kept across a restart: a restarted watcher learns again for the order's `learn_s`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use norm::bounds::{Bounds, Quota, Source};
 use norm::{Engine, Observation, Order};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+/// The sources' names and fields: what an order's watchpoints may use (norm::bounds).
+pub const SOURCES: &[Source] = &[
+    Source { name: "log", fields: &["unit", "level", "template"], numeric: false },
+    Source { name: "oom", fields: &["process"], numeric: false },
+    Source { name: "login", fields: &["user", "method", "from"], numeric: false },
+    Source { name: "unit-exit", fields: &["unit", "result"], numeric: false },
+    Source { name: "exec", fields: &["program", "user", "unit"], numeric: false },
+    Source { name: "cpu", fields: &[], numeric: true },
+    Source { name: "memory", fields: &[], numeric: true },
+    Source { name: "unit-memory", fields: &["unit"], numeric: true },
+    Source { name: "io", fields: &["device"], numeric: true },
+];
+/// A field longer than this is cut, so that a key costs a known amount of memory: whoever runs a program or writes a
+/// log line chooses its length.
+const FIELD_MAX: usize = 256;
+/// A source's line longer than this is cut, for the same reason.
+const LINE_MAX: usize = 64 << 10;
+
+/// The order in a file, when it is one this sensor runs.
+pub fn read_order(path: &Path) -> anyhow::Result<Order> {
+    let order: Order = serde_json::from_str(&std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?)
+        .with_context(|| format!("{} is not an order", path.display()))?;
+    norm::bounds::check(&order, SOURCES, &Bounds::SENSOR, now()).map_err(|e| anyhow::anyhow!("order refused: {e}"))?;
+    Ok(order)
+}
+
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
-    let mut order_path = None;
-    let mut journalctl = PathBuf::from("/usr/bin/journalctl");
-    let mut bpf_tools: Option<PathBuf> = None;
-    let mut keep: Option<PathBuf> = None;
-    let mut logs: Vec<String> = Vec::new();
+    let (mut order_path, mut journalctl, mut tail, mut keep, mut exec) = (None, None, None, None::<PathBuf>, false);
     let mut it = argv.iter();
     while let Some(a) = it.next() {
-        let mut val = || it.next().cloned().with_context(|| format!("{a} needs a value"));
+        let mut val = || it.next().map(PathBuf::from).with_context(|| format!("{a} needs a value"));
         match a.as_str() {
-            "--order" => order_path = Some(PathBuf::from(val()?)),
-            "--log" => logs.push(val()?),
-            "--journalctl" => journalctl = PathBuf::from(val()?),
-            "--bpf-tools" => bpf_tools = Some(PathBuf::from(val()?)),
-            "--observations" => keep = Some(PathBuf::from(val()?)),
-            _ => anyhow::bail!("usage: beat-sensor watch --order FILE [--log FILE]... [--journalctl PATH] \
-                                [--bpf-tools DIR] [--observations FILE]"),
+            "--order" => order_path = Some(val()?),
+            "--journalctl" => journalctl = Some(val()?),
+            "--tail" => tail = Some(val()?),
+            "--observations" => keep = Some(val()?),
+            "--exec" => exec = true,
+            _ => anyhow::bail!("watch-run: unknown argument {a}: `beat-sensor watch` starts it"),
         }
     }
-    let order_path = order_path.context("--order FILE is required")?;
-    let order: Order = serde_json::from_str(&std::fs::read_to_string(&order_path)
-        .with_context(|| format!("reading {}", order_path.display()))?)
-        .with_context(|| format!("{} is not an order", order_path.display()))?;
-    let step = order.settings.interval_s.max(1);
-    eprintln!("watch: order {} with {} watchpoints, interval {step} s", order.version, order.watchpoints.len());
+    let order = read_order(&order_path.context("--order is required")?)?; // again: this process trusts only itself
+    let (version, expires, step) = (order.version, order.expires, order.settings.interval_s);
+    let logs = order.logs.clone();
+    eprintln!("watch: order {version} of {} with {} watchpoints, interval {step} s, until {expires}", order.owner, order.watchpoints.len());
     let mut engine = Engine::new(order);
+    let mut quota = Quota::new(Bounds::SENSOR.hits_per_hour);
 
     let (tx, mut rx) = mpsc::channel::<Observation>(4096);
+    let (end, mut ended) = mpsc::channel::<String>(1);
     let mut own: HashSet<u32> = [std::process::id()].into();
     let mut children = Vec::new();
 
-    let mut journal = Command::new(&journalctl);
+    let mut journal = Command::new(journalctl.context("--journalctl is required")?);
     journal.args(["--follow", "--output", "json", "--lines", "0"]);
-    let child = spawn_lines(journal, tx.clone(), journal_entry).context("starting journalctl")?;
+    let child = spawn_lines(journal, tx.clone(), end.clone(), journal_entry).context("starting journalctl")?;
     own.extend(child.id());
     children.push(child);
 
+    let tail = tail.context("--tail is required")?;
     for path in logs {
-        let mut tail = Command::new("tail");
-        tail.args(["-n", "0", "-F", "--", &path]);
-        let child = spawn_lines(tail, tx.clone(), move |line, t| vec![log_line(&path, line, t)])
+        let mut c = Command::new(&tail);
+        c.args(["-n", "0", "-F", "--", &path]);
+        let child = spawn_lines(c, tx.clone(), end.clone(), move |line, t| vec![log_line(&path, line, t)])
             .context("starting tail")?;
         own.extend(child.id());
         children.push(child);
     }
-
-    match bpf_tools.map(|d| d.join("execsnoop")) {
-        Some(execsnoop) => {
-            let mut c = Command::new(&execsnoop);
-            c.args(["-U", "--max-args", "1"]);
-            match spawn_lines(c, tx.clone(), exec_line) {
-                Ok(child) => {
-                    own.extend(child.id());
-                    children.push(child);
-                }
-                Err(e) => eprintln!("watch: no exec source: {}: {e}", execsnoop.display()),
-            }
-        }
-        None => eprintln!("watch: no exec source (no --bpf-tools)"),
+    if exec {
+        // Not tokio's stdin: its blocked read would keep the process from ending with its order.
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
+        tokio::spawn(lines(pipe, "execsnoop".into(), tx.clone(), end.clone(), exec_line));
     }
-    drop(tx);
 
     let mut keep = match keep {
         Some(p) => Some(std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&p)
@@ -108,24 +124,33 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     sampler.sample(now()); // the first deltas start here
     let mut close = (now() / step + 1) * step;
     loop {
-        let wait = Duration::from_secs(close.saturating_sub(now()));
+        if now() >= expires {
+            eprintln!("watch: order {version} has expired");
+            return Ok(());
+        }
+        let wait = Duration::from_secs(close.min(expires).saturating_sub(now()));
         tokio::select! {
             got = rx.recv() => {
-                let Some(mut obs) = got else { anyhow::bail!("every source ended") };
+                let Some(mut obs) = got else { continue };
                 obs.own = obs.own || obs.fields.get("pid").and_then(|p| p.parse().ok())
                     .is_some_and(|p: u32| own.contains(&p))
                     || obs.fields.get("ppid").and_then(|p| p.parse().ok()).is_some_and(|p: u32| own.contains(&p));
                 obs.fields.remove("pid");
                 obs.fields.remove("ppid");
                 record(&mut keep, &obs)?;
-                emit(&mut out, engine.observe(&obs))?;
+                emit(&mut out, quota.pass(engine.observe(&obs)))?;
             }
+            Some(source) = ended.recv() => anyhow::bail!("the source {source} ended"),
             _ = tokio::time::sleep(wait) => {
+                if now() < close {
+                    continue; // the order's end comes before the interval's
+                }
                 for obs in sampler.sample(close - 1) {
                     record(&mut keep, &obs)?;
-                    emit(&mut out, engine.observe(&obs))?;
+                    emit(&mut out, quota.pass(engine.observe(&obs)))?;
                 }
-                emit(&mut out, engine.interval(close))?;
+                emit(&mut out, quota.pass(engine.interval(close)))?;
+                emit(&mut out, quota.interval(version, close))?;
                 if let Some(k) = keep.as_mut() {
                     k.flush()?;
                 }
@@ -167,30 +192,54 @@ fn record(keep: &mut Option<std::io::BufWriter<std::fs::File>>, obs: &Observatio
 }
 
 /// Runs a source's program and turns each line of its output into observations, until it ends.
-fn spawn_lines(mut cmd: Command, tx: mpsc::Sender<Observation>,
-    parse: impl Fn(&str, u64) -> Vec<Observation> + Send + 'static)
-    -> std::io::Result<tokio::process::Child> {
+fn spawn_lines(mut cmd: Command, tx: mpsc::Sender<Observation>, end: mpsc::Sender<String>,
+    parse: impl Fn(&str, u64) -> Vec<Observation> + Send + 'static) -> std::io::Result<tokio::process::Child> {
     cmd.stdout(std::process::Stdio::piped()).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let name = format!("{:?}", cmd.as_std().get_program());
     let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().expect("piped");
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            for obs in parse(&line, now()) {
-                if tx.send(obs).await.is_err() {
-                    return;
-                }
+    tokio::spawn(lines(child.stdout.take().expect("piped"), name, tx, end, parse));
+    Ok(child)
+}
+
+async fn lines(from: impl AsyncRead + Unpin, name: String, tx: mpsc::Sender<Observation>, end: mpsc::Sender<String>,
+    parse: impl Fn(&str, u64) -> Vec<Observation>) {
+    let mut from = BufReader::new(from);
+    while let Some(line) = next_line(&mut from).await {
+        for obs in parse(&line, now()) {
+            if tx.send(obs).await.is_err() {
+                return;
             }
         }
-    });
-    Ok(child)
+    }
+    let _ = end.send(name).await;
+}
+
+/// The next line, its first LINE_MAX bytes; None at the end.
+async fn next_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    let mut any = false;
+    loop {
+        let buf = from.fill_buf().await.ok()?;
+        if buf.is_empty() {
+            return any.then(|| String::from_utf8_lossy(&line).into_owned());
+        }
+        any = true;
+        let stop = buf.iter().position(|b| *b == b'\n');
+        let part = &buf[..stop.unwrap_or(buf.len())];
+        line.extend_from_slice(&part[..part.len().min(LINE_MAX - line.len())]);
+        let used = stop.map_or(buf.len(), |n| n + 1);
+        from.consume(used);
+        if stop.is_some() {
+            return Some(String::from_utf8_lossy(&line).into_owned());
+        }
+    }
 }
 
 fn obs(t: u64, source: &str, fields: &[(&str, String)]) -> Observation {
     Observation {
         t,
         source: source.into(),
-        fields: fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        fields: fields.iter().map(|(k, v)| (k.to_string(), v[..v.floor_char_boundary(FIELD_MAX)].to_string())).collect(),
         ..Default::default()
     }
 }
@@ -434,6 +483,17 @@ fn disk_sectors(stats: &str, whole: impl Fn(&str) -> bool) -> BTreeMap<String, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn long_lines_and_fields_are_cut() {
+        let text = format!("{}\nshort\nlast", "x".repeat(LINE_MAX * 2));
+        let mut from = BufReader::new(text.as_bytes());
+        assert_eq!(next_line(&mut from).await.unwrap().len(), LINE_MAX);
+        assert_eq!(next_line(&mut from).await.as_deref(), Some("short"));
+        assert_eq!(next_line(&mut from).await.as_deref(), Some("last"));
+        assert_eq!(next_line(&mut from).await, None);
+        assert_eq!(obs(0, "exec", &[("program", "é".repeat(500))]).fields["program"].len(), FIELD_MAX);
+    }
 
     #[test]
     fn templates_mask_numbers_and_quotes() {

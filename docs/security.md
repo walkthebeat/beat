@@ -126,6 +126,64 @@ A question is a Starlark program (`docs/probes.md`) run by `beat-probe` in a tra
   belongs to that user, mode 0600. The root-test `question_network` runs as both: as root it stops a unit, as
   `beat-question` it cannot.
 
+## What a watchpoint can do
+
+A question runs once and answers. A **standing order** stays on a host and answers later, when something happens. It is
+a list of **watchpoints**. A watchpoint is a standing, read-only question about one stream of observations, which
+answers (a **hit**) only when its condition comes true. An order holds nothing else: it is data, with no code and no
+command, and a field the sensor does not know refuses the whole order.
+
+`beat-sensor watch` runs one order from a file, started by hand as root. The sensor does not start it yet, and an order
+does not yet arrive signed over the bus.
+
+Five things hold for every watchpoint, whatever its order says:
+
+| It | Means | Held by |
+| --- | --- | --- |
+| **picks from closed sources** | log lines (the journal, and log files the order names), programs started, logins, services ending, out-of-memory kills, CPU, memory, memory per service, disk traffic; and only the fields each source has | the sensor, before it runs (`norm/src/bounds.rs` `check`; `sensor/src/watch.rs` `SOURCES`) |
+| **changes nothing** | it cannot write to the host, open a connection, or signal a process that is not its own user's | the kernel, through two systemd units (below) |
+| **has a fixed cost** | memory, CPU, and hits an hour have ceilings | systemd for memory and CPU, the sensor for the rest (below) |
+| **says little** | a hit says which watchpoint, when, which condition and by how much, and names the key: a program's path, a unit, a user, an address, a log file. Never a program's arguments or a file's content. The shape of a log line leaves as a hash | the sensor (`egress`) |
+| **ends** | an order names its owner and when it expires, at most 30 days ahead | the watcher, and systemd a minute later (`RuntimeMaxSec`) |
+
+So the worst a bad watchpoint does is use a bounded amount of the host and send a bounded number of useless hits.
+**Taking one away is not bounded by this:** it harms nothing on the host, but something is no longer watched.
+
+**Ceilings.** They are the sensor's; an order can only ask for less. Judgements, above what a two-hour lab run with six
+faults needed.
+
+| What | At most |
+| --- | --- |
+| Watchpoints; log files | 32; 8 |
+| Keys (distinct programs, templates, ...) | 1000 a watchpoint, 10 000 an order |
+| A key's fields, and the length of each | 4, 256 bytes |
+| Interval | 10 s to an hour |
+| Hits | 300 an hour from each watchpoint. The rest are counted, and a `quota` hit says how many |
+| The watcher | 256 MiB, 20% of one CPU |
+| The tracing of programs started | 256 MiB, 10% of one CPU |
+
+The ceiling on hits is per watchpoint, so that flooding one does not silence another. Flooding does blind the one
+flooded: past its keys, what is new is no longer told apart. It says so once, with an `overflow` hit.
+
+**The units** (`sensor/src/watch_unit.rs`), both as `beat-question`, with the hardening a question has, a network
+namespace of their own with no IP or packet sockets, and a file system that is empty but for programs, `/proc` and
+`/sys`:
+
+| Unit | Sees besides | Capabilities |
+| --- | --- | --- |
+| `beat-watch`: the models and the hits | `/etc/passwd`, the journal, the directories of the order's log files | none; `CAP_DAC_READ_SEARCH` if the order names log files |
+| `beat-watch-exec`: execsnoop, only if the order watches programs | nothing | `CAP_BPF`, `CAP_PERFMON`, `CAP_DAC_READ_SEARCH` |
+
+- **Why two.** On recent kernels `CAP_PERFMON` lets a process read any other's environment, where passwords are. The
+  unit that holds it runs one fixed program, and reads nothing an outsider wrote but programs' names.
+- **Log files.** One that the secret patterns name is refused (the rule `read()` has), and so is one whose directory
+  holds a secret the live check finds, or is as wide as `/etc`, or which is a link out of its directory.
+- **A source that ends, ends the watcher.** One that went on without it would be blind and not say so.
+- **One watcher a host:** the units' names are fixed, so a second start replaces the first. The units outlive a
+  `beat-sensor watch` that is killed outright, until the next start or the order's end.
+- The root-test `watch_sandbox` tries each way out from inside both units, after showing that each works outside them.
+  CI runs it.
+
 ## A sensor in a Kubernetes pod
 
 On Kubernetes the sensor is a DaemonSet (`packaging/kubernetes`, `docs/guide/kubernetes.md`), and the host's systemd

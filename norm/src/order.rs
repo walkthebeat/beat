@@ -13,15 +13,25 @@ use crate::proportion::Proportion;
 use crate::{Change, CounterSpec, Model, Norm, Season, Shape};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Order {
     pub version: u64,
+    /// Whose order it is, and when it stops being in force (seconds since the epoch). A sensor refuses an order
+    /// without them (bounds.rs); a replay does not care.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub expires: u64,
+    /// Log files to follow, beside the journal: absolute paths. Their lines are observations of the source `log`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
     #[serde(default)]
     pub settings: OrderSettings,
     pub watchpoints: Vec<Watchpoint>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrderSettings {
     /// Seconds per interval: counts, values and ratios are closed once an interval.
     pub interval_s: u64,
@@ -38,6 +48,7 @@ impl Default for OrderSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Watchpoint {
     pub id: String,
     /// The name of a source in the order; the sensor tags each observation with it.
@@ -78,6 +89,7 @@ pub enum ModelSpec {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trigger {
     /// With `first_seen`: report a key the first time, after the learning period.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -96,6 +108,7 @@ pub struct Trigger {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Departure {
     #[serde(default = "default_k")]
     pub k: f64,
@@ -131,13 +144,14 @@ pub struct Observation {
 }
 
 /// What leaves the host: where, when, which trigger, by how much. Never a value read from a file.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hit {
     pub order: u64,
     pub watchpoint: String,
     pub key: BTreeMap<String, String>,
     pub t: u64,
-    /// `new`, `always`, `departure`, `above`, `below`, or `overflow` (more keys than the order allows).
+    /// `new`, `always`, `departure`, `above`, `below`, `overflow` (more keys than the order allows), or `quota` (more
+    /// hits than the sensor sends: `reached`, then `back` with how many were held).
     pub trigger: String,
     /// For departure: `up`, `down`, `back`, `new_normal`; for above and below: `crossed`, `back`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

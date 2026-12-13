@@ -7,6 +7,7 @@
 //!
 //! State is constant per counter once its model is chosen, and per event key: see `README.md`.
 
+pub mod bounds;
 mod hourly;
 mod level;
 mod order;
@@ -100,6 +101,7 @@ impl Default for CounterSpec {
 
 /// A rhythm: its period, and the width of the slots it is learned in (a day in 5-minute slots is 288 slots).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Season {
     pub period_s: u64,
     pub slot_s: u64,
