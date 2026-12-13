@@ -24,9 +24,10 @@ sensor.
   beat.heartbeat.<name>                core NATS   payload: entry     sensor heartbeats: {name, sensor, labels, started, guide, sandbox, at, collectors, signature}; signed (kind heartbeat, over the entry without its signature); every collector keeps the enrolled and fresh (<35 s) ones in memory
   beat.guide.put                       request     payload: guide     the builtins guide a sensor's beat-probe prints; reply {"hash"}: kept by it
   beat.deny.get                        request     no payload         reply: the org root's deny list as signed (docs/security.md H16), or empty
-  beat.order.get.<name>                request     {"held": version}  reply: the host's standing order when newer than
-                                                                        that: Beat-Cred, Beat-Key, Beat-Targets, signed
-                                                                        and countersigned (kind order); else empty
+  beat.order.host.<name>               core NATS   payload: order     the host's standing order: Beat-Cred, Beat-Key,
+                                                                        Beat-Targets, signed and countersigned (kind
+                                                                        order); published again when a heartbeat shows
+                                                                        the host without it
   beat.hits.<name>                     request     payload: sealed    Beat-Order (its version), Beat-Batch, Beat-Target,
                                                    hits               Beat-Sensor, signed by the sensor (kind hits);
                                                                         reply as an answer's
@@ -94,8 +95,8 @@ def remember_api(url: str) -> None:
     f.write_text(url.rstrip("/") + "\n")
 
 
-def order_get(name: str) -> str:
-    return f"beat.order.get.{name}"
+def order_host(name: str) -> str:
+    return f"beat.order.host.{name}"
 
 
 def hits_subject(name: str) -> str:

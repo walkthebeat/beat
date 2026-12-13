@@ -552,7 +552,7 @@ class Enrolled:
 # --- what is signed ---------------------------------------------------------------------------------------------
 COUNTERSIGNATURE = "Beat-Countersignature"
 SIGNATURES = ("Beat-Signature", COUNTERSIGNATURE)  # what signed_bytes leaves out: both sign the same bytes
-KINDS = {"beat.ask.": "ask", "beat.ack.": "ack", "beat.answer.": "answer", "beat.hits.": "hits"}
+KINDS = {"beat.ask.": "ask", "beat.order.": "order", "beat.ack.": "ack", "beat.answer.": "answer", "beat.hits.": "hits"}
 HEARTBEAT_FRESH_S = 35   # the directory's TTL: an entry older than that is a replay or a stalled sensor
 
 

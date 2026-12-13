@@ -19,9 +19,9 @@
 //!   beat.heartbeat.<name>                core NATS   payload: entry      {name, sensor, labels, started, guide, sandbox, secret_walk, at, collectors, signature}; signed (kind heartbeat, over the entry without its signature); every collector keeps the fresh (<35 s) ones in memory
 //!   beat.guide.put                       request     payload: guide      the builtins guide beat-probe prints; reply {"hash"} (kept by its hash)
 //!   beat.deny.get                        request     no payload          reply: the org root's deny list as signed, or empty
-//!   beat.order.get.<name>                request     {"held": version}   reply: the host's standing order when newer than that,
-//!                                                                         Beat-Cred, Beat-Key, Beat-Targets, signed and
-//!                                                                         countersigned (kind order); else empty
+//!   beat.order.host.<name>               core NATS   payload: order      Beat-Cred, Beat-Key, Beat-Targets, signed and
+//!                                                                         countersigned (kind order); published again
+//!                                                                         when a heartbeat shows the host without it
 //!   beat.hits.<name>                     request     payload: sealed     Beat-Order (its version), Beat-Batch, Beat-Target,
 //!                                                    hits                Beat-Sensor; signed (kind hits); reply as an answer's
 //!
@@ -36,8 +36,8 @@ pub const GUIDE_PUT: &str = "beat.guide.put";
 /// The org root's deny list (docs/security.md H16), as the collector holds it.
 pub const DENY_GET: &str = "beat.deny.get";
 
-pub fn order_get(name: &str) -> String {
-    format!("beat.order.get.{name}")
+pub fn order_host(name: &str) -> String {
+    format!("beat.order.host.{name}")
 }
 
 pub fn hits_subject(name: &str) -> String {

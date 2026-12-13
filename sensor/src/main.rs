@@ -680,7 +680,15 @@ async fn heartbeat(cfg: Arc<Config>, client: async_nats::Client) {
         if let Err(e) = client.publish(wire::heartbeat_subject(&cfg.name), wire::canonical(&entry).into()).await {
             eprintln!("heartbeat: {e}");
         }
-        tokio::time::sleep(HEARTBEAT).await;
+        // At once when the standing order changes state, at most one a second.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let changed = async {
+            match &cfg.orders {
+                Some(o) => o.changed.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let _ = tokio::time::timeout(HEARTBEAT - Duration::from_secs(1), changed).await;
     }
 }
 
@@ -739,10 +747,12 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("connecting to {}", cfg.nats))?;
     let all = client.subscribe(wire::ASK_ALL).await?;
     let mine = client.subscribe(wire::ask_host(&cfg.name)).await?;
+    // Before the first heartbeat, which the service answers with the order this host should have.
+    let orders = client.subscribe(wire::order_host(&cfg.name)).await?;
     eprintln!("{} as {:?}: listening on {} and {} via {}", cfg.version, cfg.name, wire::ASK_ALL,
               wire::ask_host(&cfg.name), cfg.nats);
     tokio::spawn(heartbeat(cfg.clone(), client.clone()));
-    tokio::spawn(orders::follow(cfg.clone(), client.clone()));
+    tokio::spawn(orders::follow(cfg.clone(), client.clone(), orders));
     if cfg.runner.sandbox.is_some() {
         let walking = cfg.clone();
         tokio::spawn(async move { walking.runner.walk_forever().await });

@@ -7,8 +7,11 @@
 //!             (the order is kept in --order's file), so an old one sent again is refused. One from the future is too:
 //!             no later order could replace it.
 //!   expires   at most 30 days ahead (norm::bounds), and not after its owner's credential.
-//!   standing  everything is checked again every POLL: an order ends when its owner is denied, or its root or
+//!   standing  everything is checked again every RECHECK: an order ends when its owner is denied, or its root or
 //!             collector key is removed from the host.
+//! The service publishes an order to its host, and the bus keeps nothing: one published while the host was away is
+//! published again when a heartbeat shows the host without it. A heartbeat goes out at once when anything here changes,
+//! so whoever set an order sees which hosts run it, and which refused it and why.
 //! An order without watchpoints ends the one before it: ending one takes a member's signature, as setting one does.
 //!
 //! The watcher runs as `beat-sensor watch` (watch_unit.rs), started again when it dies. It reads what anyone on the host
@@ -21,14 +24,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{oneshot, Notify};
 
 use crate::{seal, unix_now, watch, watch_unit, wire, Config, Delivery};
 
-/// How often the sensor asks for a newer order and checks the one it holds again: the heartbeat's pace.
-const POLL: Duration = Duration::from_secs(10);
+/// How often the sensor checks the order it holds again (nothing is sent for it).
+const RECHECK: Duration = Duration::from_secs(10);
 /// First wait before a watcher that died is started again, doubled up to RESTART_MAX; from the start after it ran for
 /// STEADY. Each start learns again, so one that keeps dying watches nothing: the heartbeat says so.
 const RESTART_FIRST: Duration = Duration::from_secs(10);
@@ -117,8 +121,8 @@ struct State {
     phase: &'static str,
     why: Option<String>,
     restarts: u64,
-    /// The last order not taken, and why.
-    refused: Option<String>,
+    /// The last order not taken: its version, when it says one, and why.
+    refused: Option<(Option<u64>, String)>,
 }
 
 pub struct Orders {
@@ -130,18 +134,28 @@ pub struct Orders {
     state: Mutex<State>,
     waiting: Mutex<Waiting>,
     more: Notify,
+    /// Something the heartbeat says has changed.
+    pub changed: Notify,
 }
 
 impl Orders {
+    /// With the order kept from before, so that the first heartbeat has it.
     pub fn new(file: PathBuf, args: Vec<String>, systemd: PathBuf) -> Self {
-        Orders { file, args, systemd, state: Default::default(), waiting: Default::default(), more: Notify::new() }
+        let o = Orders { file, args, systemd, state: Default::default(), waiting: Default::default(), more: Notify::new(), changed: Notify::new() };
+        match o.load() {
+            Ok(Some(t)) => *o.state.lock().unwrap() = State { held: Some(Arc::new(t)), phase: "starting", ..State::default() },
+            Ok(None) => {}
+            Err(e) => eprintln!("--order {}: {e}", o.file.display()),
+        }
+        o
     }
 
     pub fn heartbeat(&self) -> Value {
         let s = self.state.lock().unwrap();
         let held = s.held.as_ref();
         json!({"version": held.map(|t| t.order.version), "owner": held.map(|t| t.order.owner.clone()),
-               "state": s.phase, "why": s.why, "restarts": s.restarts, "refused": s.refused,
+               "state": s.phase, "why": s.why, "restarts": s.restarts,
+               "refused": s.refused.as_ref().map(|(version, why)| json!({"version": version, "why": why})),
                "waiting": self.waiting.lock().unwrap().hits.len()})
     }
 
@@ -150,8 +164,12 @@ impl Orders {
     }
 
     fn phase(&self, phase: &'static str, why: Option<String>) {
+        let why = why.map(|w| w.chars().take(300).collect());
         let mut s = self.state.lock().unwrap();
-        (s.phase, s.why) = (phase, why.map(|w| w.chars().take(300).collect()));
+        if (s.phase, &s.why) != (phase, &why) {
+            (s.phase, s.why) = (phase, why);
+            self.changed.notify_one();
+        }
     }
 
     /// The order kept from before this sensor started, whether it still stands or not: its version counts either way.
@@ -187,7 +205,11 @@ impl Orders {
     /// Takes an order the service handed over, if it is one for this sensor and newer than the one held.
     fn take(&self, trust: &Trust, headers: seal::Headers, payload: Vec<u8>, now: i64) -> Result<(), String> {
         let new = check(trust, headers, payload, now)?;
-        replaces(&new, self.held().as_deref())?;
+        let held = self.held();
+        replaces(&new, held.as_deref())?;
+        if held.is_some_and(|h| h.payload == new.payload && h.headers.iter().all(|x| new.headers.contains(x))) {
+            return Ok(()); // published again before our heartbeat said we have it
+        }
         self.keep(&new).map_err(|e| format!("order version {}: not kept in {}: {e}", new.order.version, self.file.display()))?;
         match new.ends() {
             true => eprintln!("order {} of {} taken: it ends the one before it", new.order.version, new.order.owner),
@@ -196,7 +218,20 @@ impl Orders {
         }
         let mut s = self.state.lock().unwrap();
         (s.held, s.refused, s.restarts) = (Some(Arc::new(new)), None, 0);
+        self.changed.notify_one();
         Ok(())
+    }
+
+    /// Says once that an order was refused, however often it is published.
+    fn refuse(&self, payload: &[u8], why: String) {
+        let version = serde_json::from_slice::<Value>(payload).ok().and_then(|o| o["version"].as_u64());
+        let refused = Some((version, why.chars().take(300).collect()));
+        let mut s = self.state.lock().unwrap();
+        if s.refused != refused {
+            eprintln!("refused an order: {why}");
+            s.refused = refused;
+            self.changed.notify_one();
+        }
     }
 
     /// The order to run now, if any; else the state says why there is none.
@@ -219,14 +254,11 @@ impl Orders {
 }
 
 /// Keeps the host's watcher what its order says, for as long as the sensor runs.
-pub async fn follow(cfg: Arc<Config>, client: async_nats::Client) {
+pub async fn follow(cfg: Arc<Config>, client: async_nats::Client, mut orders: async_nats::Subscriber) {
     let Some(o) = &cfg.orders else { return };
     watch_unit::stop(&o.systemd).await; // a sensor that was killed may have left them
-    match o.load() {
-        Ok(t) => o.state.lock().unwrap().held = t.map(Arc::new),
-        Err(e) => eprintln!("--order {}: {e}", o.file.display()),
-    }
     tokio::spawn(send(cfg.clone(), client.clone()));
+    let mut recheck = tokio::time::interval(RECHECK);
     let mut running: Option<Running> = None;
     loop {
         let standing = trusting(&cfg, |t| o.standing(t, unix_now()));
@@ -236,38 +268,16 @@ pub async fn follow(cfg: Arc<Config>, client: async_nats::Client) {
             }
             running = standing.map(|s| Running::start(cfg.clone(), s));
         }
-        match ask(&cfg, o, &client).await {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(why) => {
-                let mut s = o.state.lock().unwrap();
-                if s.refused.as_ref() != Some(&why) {
-                    eprintln!("refused an order: {why}");
-                    s.refused = Some(why);
+        tokio::select! {
+            _ = recheck.tick() => {}
+            Some(msg) = orders.next() => {
+                let taken = seal::headers_of(&msg).and_then(|h| trusting(&cfg, |t| o.take(t, h, msg.payload.to_vec(), unix_now())));
+                if let Err(why) = taken {
+                    o.refuse(&msg.payload, why);
                 }
             }
         }
-        tokio::time::sleep(POLL).await;
     }
-}
-
-/// Asks the service for an order newer than the one held; true when one was taken. One that no longer stands may have
-/// been signed again with the same version, so then whatever there is.
-async fn ask(cfg: &Config, o: &Orders, client: &async_nats::Client) -> Result<bool, String> {
-    let held = match o.state.lock().unwrap() {
-        s if s.phase == "refused" => 0,
-        s => s.held.as_ref().map_or(0, |t| t.order.version),
-    };
-    let request = client.request(wire::order_get(&cfg.name), wire::canonical(&json!({"held": held})).into());
-    let Ok(reply) = request.await else { return Ok(false) }; // again in a moment; a service without orders never answers
-    if reply.payload.is_empty() {
-        return Ok(false);
-    }
-    let headers = seal::headers_of(&reply)?;
-    if o.held().is_some_and(|h| h.payload == reply.payload && h.headers.iter().all(|x| headers.contains(x))) {
-        return Ok(false); // the one held, which does not stand
-    }
-    trusting(cfg, |t| o.take(t, headers, reply.payload.to_vec(), unix_now())).map(|_| true)
 }
 
 struct Running {
@@ -602,13 +612,17 @@ mod tests {
         host.take(&o, version(NOW - 4)).unwrap();
         // Across a restart too, and when a member has ended it.
         let again = host.orders();
-        again.state.lock().unwrap().held = again.load().unwrap().map(Arc::new);
+        assert_eq!((&again.heartbeat()["version"], &again.heartbeat()["state"]), (&json!(NOW - 4), &json!("starting")));
         assert!(host.take(&again, version(NOW - 5)).unwrap_err().contains("older"));
         assert!(host.trust(|t| again.standing(t, NOW)).is_some());
         host.take(&again, host.signed(|o| { o["version"] = (NOW - 3).into(); o["watchpoints"] = json!([]) })).unwrap();
         assert!(host.trust(|t| again.standing(t, NOW)).is_none());
         assert_eq!(again.heartbeat()["state"], "ended");
-        assert!(host.take(&again, version(NOW - 4)).unwrap_err().contains("older"));
+        let why = host.take(&again, version(NOW - 4)).unwrap_err();
+        again.refuse(&version(NOW - 4).1, why);
+        assert_eq!(again.heartbeat()["refused"]["version"], NOW - 4);
+        again.refuse(b"not JSON", "x".into());
+        assert_eq!(again.heartbeat()["refused"], json!({"version": null, "why": "x"}));
     }
 
     #[test]

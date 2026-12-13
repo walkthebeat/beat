@@ -139,7 +139,7 @@ three more things are checked (`sensor/src/orders.rs`; the rules are in `docs/pr
 - **An old order cannot be sent again.** Only a newer one replaces the one held, also across a restart.
 - **An order ends with its owner.** It cannot outlive its owner's credential, and it stops within 20 seconds or so of its
   owner going on the deny list.
-- **The service cannot end one.** That takes a member's signature. What the service can do is not pass one on.
+- **The service cannot end one.** That takes a member's signature. The service can only fail to pass one on.
 
 A sensor installed anew holds nothing, so it takes any order for its host that is still in force, an older one too.
 

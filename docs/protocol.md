@@ -23,7 +23,7 @@ the relations (survey, target, times).
 | `beat.heartbeat.<name>` | core NATS | heartbeat | sensor | (the entry is signed JSON) |
 | `beat.guide.put` | request | the builtins guide | sensor | reply `{"hash"}`: kept by it |
 | `beat.deny.get` | request | none | sensor | reply: the org root's deny list as the root signed it, or empty |
-| `beat.order.get.<name>` | request | `{"held": version}` | sensor | reply: the host's standing order, when newer than the one held, else empty. Headers of the reply: Beat-Cred, Beat-Key, Beat-Targets |
+| `beat.order.host.<name>` | core NATS | order | member, countersigned by the collector | Beat-Cred, Beat-Key, Beat-Targets |
 | `beat.hits.<name>` | request | sealed hits | sensor | Beat-Order, Beat-Batch, Beat-Target, Beat-Sensor; reply as for an answer |
 
 `Beat-Phases` says where an answer's time went: `key=N,...`, in milliseconds except keys ending in `_calls` (counts)
@@ -78,8 +78,10 @@ What one sends when its condition comes true is a **hit**. A host holds one orde
 a question is, kind `order`: by a member, and by the collector over the same bytes. `Beat-Targets` names its hosts, and
 `Beat-Key` is the public key its hits are sealed to, which is the collector's.
 
-The sensor asks for it every 10 s, saying which version it holds (0 for none). It takes an order only when all of this
-holds:
+The service publishes an order to each of its hosts. The bus keeps nothing, so a host that was away missed it. Each
+heartbeat says which version the host holds, and the service publishes the order again to one that does not have it.
+
+The sensor takes an order only when all of this holds:
 
 - both signatures are good, and the member is not on the deny list;
 - `Beat-Targets` names this host;
@@ -103,8 +105,10 @@ service says it is stored. Up to 1000 hits wait in memory meanwhile. Past that, 
 how many. A restart of the sensor loses those that wait.
 
 **The heartbeat** says how the order is doing, in `order`: `version`, `owner`, `state` (`starting`, `watching`,
-`failing`, `ended` or `refused`), `why`, `restarts`, `refused` (the last order not taken, and why) and `waiting`. It is
-null on a sensor that cannot run one: questions there do not run in systemd units.
+`failing`, `ended` or `refused`), `why`, `restarts`, `refused` (the last order not taken: its `version` and `why`) and
+`waiting`. It is null on a sensor that cannot run one: questions there do not run in systemd units. A sensor sends a
+heartbeat at once when any of this changes. So setting an order ends as a survey does, with each host accounted for: it
+runs the order, refused it, cannot run it, is up and said nothing, or is down.
 
 ## Blobs
 
@@ -178,7 +182,7 @@ each other's questions, and two orgs may each have a sensor of the same name.
 
 | Login | Key | Life | Subscribe | Publish |
 | --- | --- | --- | --- | --- |
-| sensor `<name>` | its enrolled key | an hour | `beat.ask.all`, `beat.ask.host.<name>`, `_INBOX_<name>.>` | `beat.ack.*`, `beat.answer.*`, `beat.heartbeat.<name>`, `beat.guide.put`, `beat.deny.get`, `beat.order.get.<name>`, `beat.hits.<name>` |
+| sensor `<name>` | its enrolled key | an hour | `beat.ask.all`, `beat.ask.host.<name>`, `beat.order.host.<name>`, `_INBOX_<name>.>` | `beat.ack.*`, `beat.answer.*`, `beat.heartbeat.<name>`, `beat.guide.put`, `beat.deny.get`, `beat.hits.<name>` |
 | collector | the service's | a day | everything in the account | everything in the account |
 | API | the service's | a day | `_INBOX_serve.>` | `beat.api.>`, `beat.cp.>` |
 
