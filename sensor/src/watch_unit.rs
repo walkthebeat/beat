@@ -322,6 +322,7 @@ pub async fn stop(systemd: &Path) {
 fn unit(o: &Options, name: &str, props: &[String], argv: &[&str]) -> Command {
     let mut c = Command::new(o.systemd.join("systemd-run"));
     c.args(["--quiet", "--wait", "--collect", "--service-type=exec", "--unit", name]);
+    c.arg(format!("--description=beat standing order: {}", if name == EXEC { "programs started" } else { "the watcher" }));
     // Its threads by the host's CPUs would be more than TasksMax on a large host.
     c.args(["-E", "LANG=C.UTF-8", "-E", "TOKIO_WORKER_THREADS=2"]);
     for p in props {
