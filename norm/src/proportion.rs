@@ -43,6 +43,10 @@ impl Proportion {
         let score = if d > 0.0 { surprise_upper(m, n, p) } else { surprise_upper(n - m, n, 1.0 - p) };
         let limit = threshold(s.k);
         let mut out = None;
+        // To the other side of what was learned: another departure (level.rs).
+        if self.dev.as_ref().is_some_and(|dev| (dev.peak - p) * d < 0.0) && score >= limit && d.abs() > spec.floor {
+            self.dev = None;
+        }
         if let Some(dev) = &mut self.dev {
             if d.abs() > (dev.peak - p).abs() {
                 dev.peak = share;
@@ -128,6 +132,20 @@ mod tests {
         // 15 errors in 100 at 0.2%: about 1e-23
         assert!((surprise_upper(15.0, 100.0, 0.002) - 23.0).abs() < 1.0);
         assert!((threshold(4.0) - 4.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_share_that_rises_and_then_falls_is_two_departures() {
+        let (spec, s) = (CounterSpec { floor: 0.05, adopt: false, ..CounterSpec::default() }, Settings::default());
+        let mut m = Proportion::new();
+        let mut fired = Vec::new();
+        for i in 0..200u64 {
+            let share = if i < 100 { 0.5 } else if i < 150 { 0.8 } else { 0.1 };
+            if let Some(c) = m.observe(i * 60, share * 100.0, 100.0, &spec, &s) {
+                fired.push((i, c));
+            }
+        }
+        assert!(matches!(fired[..], [(100, Change::Up { .. }), (150, Change::Down { .. })]), "{fired:?}");
     }
 
     #[test]

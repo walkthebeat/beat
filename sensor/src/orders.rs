@@ -359,7 +359,11 @@ async fn watch_once(o: &Orders, order: &Taken, stop: &mut oneshot::Receiver<()>)
                 if line.starts_with(watch::STARTED) {
                     o.phase("watching", None);
                 }
-                last = line;
+                // `beat-sensor watch` ends by saying that its unit did. Why is in the line before, when there is one.
+                let only_that = line.starts_with("Error: ") && line.contains(" ended: exit status");
+                if !(only_that && !last.is_empty() && !last.starts_with(watch::STARTED)) {
+                    last = line;
+                }
             }
         };
         tokio::join!(hits, said);

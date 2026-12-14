@@ -96,6 +96,10 @@ impl Seasonal {
         self.window = ((self.window << 1) | (r.abs() > band) as u32) & mask;
         let violations = self.window.count_ones();
         let mut out = None;
+        // To the other side of the forecast: another departure (level.rs).
+        if self.dev.as_ref().is_some_and(|dev| dev.peak * r < 0.0) && r.abs() > band {
+            self.dev = None;
+        }
         if let Some(dev) = &mut self.dev {
             if r.abs() > dev.peak.abs() {
                 dev.peak = r;
@@ -133,5 +137,26 @@ impl Seasonal {
         self.c[i] = s.hw_gamma * (y - self.a) + (1.0 - s.hw_gamma) * self.c[i];
         self.d[i] = s.hw_gamma * rc.abs() + (1.0 - s.hw_gamma) * self.d[i];
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rhythm_that_rises_and_then_falls_silent_is_two_departures() {
+        let (spec, s) = (CounterSpec { floor: 5.0, adopt: false, ..CounterSpec::default() }, Settings::default());
+        let mut m = Seasonal::new(Season { period_s: 3600, slot_s: 300 });
+        let mut fired = Vec::new();
+        for i in 0..240u64 {
+            let usual = 50.0 + 20.0 * ((i / 5 % 12) as f64 / 12.0) + (i % 3) as f64;
+            let x = if i < 150 { usual } else if i < 190 { usual + 60.0 } else { 0.0 };
+            match m.observe(i * 60, x, &spec, &s) {
+                Some(Change::Model { .. }) | None => {}
+                Some(c) => fired.push((i, c)),
+            }
+        }
+        assert!(matches!(fired[..], [(150..165, Change::Up { .. }), (190..195, Change::Down { .. })]), "{fired:?}");
     }
 }
