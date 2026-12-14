@@ -50,6 +50,8 @@ jobs:
           probe=$(nix build .#beat-probe --no-link --print-out-paths)
           tools=$(nix build .#wasm-tools --no-link --print-out-paths)
           osq=$(nix build nixpkgs#osquery --no-link --print-out-paths --inputs-from .)
+          # The sandbox test starts the sensor itself inside the watcher's units; `cargo test --no-run` does not build it.
+          (cd sensor && nix develop .. --command cargo build)
           test=$(cd sensor && nix develop .. --command cargo test --no-run --message-format=json 2>/dev/null \
             | python3 -c 'import json,sys
           for l in sys.stdin:
