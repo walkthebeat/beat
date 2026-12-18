@@ -18,7 +18,7 @@ beat's default pack (written by Claude for the dispatcher's quick look, 2026-12-
 """
 
 TAIL = 50000
-AROUND = 150             # lines either side of the first match summarized as "what else was there"
+AROUND = 150             # lines either side of the latest match summarized as "what else was there"
 HISTORY = "-24h"         # the journal looked back over for earlier lines of the kind
 JOURNAL_LIMIT = 20000
 
@@ -33,7 +33,9 @@ def _excerpts(subject: str, excerpts: list[typing.Any]) -> None:
             emit("%s#%d" % (subject, n + 1), "match" if near == 0 else "context", _line(near, text), "drain")
 
 def _file(subject: str, path: str, h: str, context: int) -> None:
-    x = log_extract(path = path, tail = TAIL, hashes = [h], context = context, first = True, limit = 3)
+    # The latest matches, not the first: the watcher learns only from its own start, so the file may hold the kind
+    # from days before the hit (db-2's "recovery has paused" from an earlier run, 2026-12-18).
+    x = log_extract(path = path, tail = TAIL, hashes = [h], context = context, limit = 3)
     emit(subject, "source", "file", "drain")
     emit(subject, "matched_count", str(x["matched"]), "drain", kind = "metric")
     emit(subject, "lines_read_count", str(x["span"]["lines_read"]), "drain", kind = "metric")
@@ -43,9 +45,9 @@ def _file(subject: str, path: str, h: str, context: int) -> None:
         return
     _excerpts(subject, x["excerpts"])
     if x["matched"] > 3:
-        last = log_extract(path = path, tail = TAIL, hashes = [h], limit = 1)
-        emit(subject, "last_line", last["lines"][0], "drain")
-    wide = log_extract(path = path, tail = TAIL, hashes = [h], context = AROUND, first = True, limit = 1)
+        earliest = log_extract(path = path, tail = TAIL, hashes = [h], first = True, limit = 1)
+        emit(subject, "first_line", earliest["lines"][0], "drain")
+    wide = log_extract(path = path, tail = TAIL, hashes = [h], context = AROUND, limit = 1)
     lines = wide["excerpts"][0]["lines"]
     emit_log_summary("around:" + h, log_summary(lines = lines, top = 15, examples = 1, minutes = 0))
 
