@@ -274,6 +274,9 @@ fn logs() {
     assert!(has(&r, x, "matched_count", "3"), "{r:#}");
     assert!(has(&r, x, "line", "Oct  7 09:05:02 legacy-web-1 sshd[1262]: Invalid user  0101 from 198.51.100.4"), "raw, last: {r:#}");
     assert!(!has(&r, x, "line", "Oct  7 09:00:01 legacy-web-1 sshd[1201]: Invalid user admin from 203.0.113.9"), "limit 2: {r:#}");
+    let h = "hash:/var/log/auth.log";
+    assert!(has(&r, h, "matched_count", "1") && has(&r, h, "excerpt_lines_count", "3"), "{r:#}");
+    assert!(has(&r, h, "line", "Oct  7 09:03:40 legacy-web-1 sshd[1230]: pam_unix(sshd:session): session closed for user ops"), "{r:#}");
     assert!(has(&r, &format!("curated:{invalid}"), "new", "no"), "{r:#}");
     assert!(records(&r).iter().any(|x| x.0.starts_with("curated:") && x.2 == "yes"), "lines outside the curated set are new: {r:#}");
     assert!(has(&r, "journal", "lines_count", "3"), "{r:#}");

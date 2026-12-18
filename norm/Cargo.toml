@@ -12,6 +12,8 @@ name = "norm"
 # Only to read orders and write hits. norm is pure computation: observations come in with their time, hits go
 # out; no I/O, no clock.
 serde = { version = "1", features = ["derive"] }
+# template.rs: the hash a log template leaves the host as, shared with drain
+sha2 = "0.10"
 
 [dev-dependencies]
 serde_json = "1"  # examples/run.rs reads an order and observations as JSON

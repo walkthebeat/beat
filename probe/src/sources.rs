@@ -489,6 +489,9 @@ impl Journal {
         if let Some(s) = &o.since {
             argv.push(format!("--since={s}"));
         }
+        if let Some(u) = &o.until {
+            argv.push(format!("--until={u}"));
+        }
         if let Some(g) = &o.grep {
             argv.push(format!("--grep={g}"));
         }
@@ -572,7 +575,7 @@ mod tests {
         std::fs::write(&fake, format!("#!/bin/sh\necho '{}'\necho '{}'\necho '{}'\n", line(3), line(2), line(1))).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let j = super::Journal { journalctl: fake };
-        let ask = |limit| crate::host::JournalOptions { kernel: false, unit: None, since: None, grep: None, limit };
+        let ask = |limit| crate::host::JournalOptions { kernel: false, unit: None, since: None, until: None, grep: None, limit };
         let messages = |rows: &[Value]| rows.iter().map(|r| r["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let (rows, cut) = j.entries(&ask(2)).unwrap();
         assert_eq!((messages(&rows), cut), (vec!["m2".to_string(), "m3".to_string()], true));
