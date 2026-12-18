@@ -102,7 +102,14 @@ rec {
 
   # drain: log template summaries (docs/security.md C21), ours, over the pinned drain3 crate (wasm/drain).
   # crane, as the native crates: the dependencies (drain3, regex, serde_json) are built once per Cargo.lock.
-  drainArgs = { pname = "beat-drain"; version = "0.1.0"; src = ./drain; strictDeps = true; env = reproducible; };
+  # It links norm (../norm, for the watcher's template hash): the source holds both, and the build runs in wasm/drain.
+  drainArgs = {
+    pname = "beat-drain"; version = "0.1.0"; strictDeps = true; env = reproducible;
+    src = pkgs.lib.fileset.toSource { root = ../.; fileset = pkgs.lib.fileset.unions [ ./drain ../norm ]; };
+    cargoToml = ./drain/Cargo.toml;
+    cargoLock = ./drain/Cargo.lock;
+    postUnpack = ''cd $sourceRoot/wasm/drain; sourceRoot="."'';
+  };
   drainWasmArgs = drainArgs // { CARGO_BUILD_TARGET = target; doCheck = false; };
   drainDeps = craneLib.buildDepsOnly drainWasmArgs;
   drain = craneLib.buildPackage (drainWasmArgs // {

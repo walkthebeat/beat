@@ -107,6 +107,7 @@ impl Host for Timed {
             }
             w.extend(opts.unit.as_ref().map(|u| format!("unit={u}")));
             w.extend(opts.since.as_ref().map(|s| format!("since={s}")));
+            w.extend(opts.until.as_ref().map(|u| format!("until={u}")));
             w.extend(opts.grep.as_ref().map(|g| format!("grep={g}")));
             w.push(format!("limit={}", opts.limit));
             w.join(" ")

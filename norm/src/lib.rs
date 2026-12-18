@@ -14,6 +14,7 @@ mod order;
 mod proportion;
 mod seasonal;
 mod sparse;
+pub mod template;
 
 use std::collections::{HashMap, VecDeque};
 

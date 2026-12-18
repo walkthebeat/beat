@@ -65,18 +65,27 @@ def log_extract(
         first: bool = False,
         self_names: list[str] = [],
         header: int = 0,
-        masks: dict[str, str] = {}) -> dict[str, typing.Any]:
+        masks: dict[str, str] = {},
+        hashes: list[str] = [],
+        context: int = 0) -> dict[str, typing.Any]:
     """The lines themselves (unmasked) that match any of `templates` (as log_summary reports them) and the regex
     `grep`: {"matched": N, "lines": [...], "span"}, the last `limit` of them (the first with `first`).
     "span" ({"lines_read", "first_time", "last_time"}) is what the call covered, as in log_summary: two calls over
     one file cover different stretches unless they are given the same `tail` (and a live file can grow between
-    them)."""
+    them).
+    `hashes`: lines whose template as the sensor's watcher computes it has one of these hashes (`sha256:...`, what a
+    watchpoint's hit names a log line by). `context`: also "excerpts", each kept match with `context` lines either
+    side, overlapping ones merged: [{"lines": [...], "match": [index in lines, ...]}]."""
     stages, stdin = _input(path, lines, tail)
     drain = ["drain", "--extract", "--limit", str(limit)] + _options(self_names, header, masks, templates)
     if grep != None:
         drain += ["--grep", grep]
     if first:
         drain.append("--first")
+    for h in hashes:
+        drain += ["--hash", h]
+    if context > 0:
+        drain += ["--context", str(context)]
     return json.decode(pipe(stdin = stdin, *(stages + [drain])).stdout)
 
 def _number(x: typing.Any) -> str:
