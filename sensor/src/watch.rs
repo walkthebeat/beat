@@ -178,13 +178,11 @@ fn emit(out: &mut std::io::Stdout, hits: Vec<norm::Hit>) -> anyhow::Result<()> {
 }
 
 /// A template is free text from a log line, and a line may carry what it should not (sudo logs whole command
-/// lines): it leaves the host as a hash, which an investigation matches against the host's journal through a probe.
-/// The observations file, on the host, keeps the text.
+/// lines): it leaves the host as a hash (`norm::template::hash`), which an investigation traces back to the lines
+/// with a probe (drain's `--hash`). The observations file, on the host, keeps the text.
 fn egress(hit: &mut norm::Hit) {
-    use sha2::Digest;
     if let Some(t) = hit.key.get_mut("template") {
-        let digest = sha2::Sha256::digest(t.as_bytes());
-        *t = format!("sha256:{}", digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        *t = norm::template::hash(t);
     }
 }
 
@@ -337,37 +335,7 @@ fn log_line(path: &str, line: &str, t: u64) -> Observation {
     obs(t, "log", &[("unit", path.into()), ("level", level.into()), ("template", template(line))])
 }
 
-/// A log line's shape: each token holding a digit becomes `<*>`, and quoted text `"<*>"` (as Drain does). Capped,
-/// so a long line costs one key, not its length.
-fn template(message: &str) -> String {
-    let mut out = String::new();
-    let mut open: Option<char> = None; // inside quoted text that spans tokens
-    for tok in message.split_whitespace() {
-        if let Some(q) = open {
-            if tok.contains(q) {
-                open = None;
-            }
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        if let Some(q) = tok.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            out.push_str("\"<*>\"");
-            if !tok[1..].contains(q) {
-                open = Some(q);
-            }
-        } else if tok.bytes().any(|b| b.is_ascii_digit()) {
-            out.push_str("<*>");
-        } else {
-            out.push_str(tok);
-        }
-        if out.len() > 200 {
-            break;
-        }
-    }
-    out
-}
+use norm::template::template;
 
 /// One line of `execsnoop -U --max-args 1`: "UID PCOMM PID PPID RET ARGS", ARGS being the program's path and "...".
 fn exec_line(line: &str, t: u64) -> Vec<Observation> {
@@ -518,14 +486,6 @@ mod tests {
         assert_eq!(next_line(&mut from).await.as_deref(), Some("last"));
         assert_eq!(next_line(&mut from).await, None);
         assert_eq!(obs(0, "exec", &[("program", "é".repeat(500))]).fields["program"].len(), FIELD_MAX);
-    }
-
-    #[test]
-    fn templates_mask_numbers_and_quotes() {
-        assert_eq!(template("GET /orders/1234 took 35ms"), "GET <*> took <*>");
-        assert_eq!(template("user \"alice smith\" logged in"), "user \"<*>\" logged in");
-        assert_eq!(template("key 'x' set"), "key \"<*>\" set");
-        assert_eq!(template("slow query"), "slow query");
     }
 
     #[test]

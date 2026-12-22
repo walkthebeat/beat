@@ -150,8 +150,8 @@ readlink(path: str) -> str | None
 
 ```python
 osq(query: str, *params) -> list[dict[str, typing.Any]]
-journal(kernel: bool = False, unit: str | None = None, since: str | None = None, grep: str | None = None,
-        limit: int = 1000) -> list[dict[str, typing.Any]]      # .ts, .unit, .pid, .priority, .message
+journal(kernel: bool = False, unit: str | None = None, since: str | None = None, until: str | None = None,
+        grep: str | None = None, limit: int = 1000) -> list[dict[str, typing.Any]]      # .ts, .unit, .pid, .priority, .message
 secrets() -> list[Secret]           # .path, .kind, .mode, .uid, .gid, .size, .mtime
 environ(pid: int) -> list[EnvVar]   # .name; .value (known-safe names, passwords masked) or .hash (a token: docs/security.md)
 sample(patterns: list[str], seconds: float = 1.0) -> Sample   # .seconds .before .after ({path: content})
@@ -207,7 +207,8 @@ log_summary(path=None, lines=None, tail=0, self_names=[], header=0, templates=No
             top=200, cap=8, examples=3) -> dict        # .lines .skipped .omitted .templates[{id template count
                                                        #   params[{distinct values min max}] examples new}]
 log_extract(path=None, lines=None, tail=0, templates=None, grep=None, limit=20, first=False, self_names=[],
-            header=0, masks={}) -> dict                # .matched .lines (as written: C22)
+            header=0, masks={}, hashes=[], context=0)
+                                                       # .matched .lines (as written: C22) .excerpts (with context)
 emit_log_summary(name, summary, source="drain")        # records: log:<name>#<template id> template, lines_count,
                                                        #   p<i>, p<i>_distinct_count, p<i>_min/_max, example, new
 ```
@@ -228,6 +229,12 @@ emit_log_summary(name, summary, source="drain")        # records: log:<name>#<te
   question passes them as `templates=[...]`, so every host reports the same templates (and mines the rest, marked
   `new`); `log_extract` returns the lines behind a template or a pattern. Nothing is kept on the sensor between
   questions: a question's window is its input (`tail=`, or `journal(since=...)`).
+- **[B13b]** A watchpoint's hit names a log line only by the hash of its template (the sensor's watcher masks each
+  token holding a digit and quoted text, then hashes: `norm::template`), because a line may carry a secret.
+  `log_extract(hashes=[...])` finds the lines behind it: drain computes the same template with the same code and
+  keeps the lines whose hash matches, so nothing maps hashes to lines on the host and the text comes back only
+  through a probe, past the secret check like any answer. `context=N` adds the lines around each match, marked,
+  because what surrounds a new line often explains it. The `log-new-kind` pack asks this of one hit (2026-12-18).
 - **Gregg's 60-second checklist**: two built-ins in Starlark over `sample()`
   (`probe/src/checklist.star`, defined on every sensor). `checklist(seconds=5, top=10, cgroup_depth=4)` returns the
   USE method's reading (`use`: per resource, utilization, saturation, errors, as text) and its numbers: load, CPU

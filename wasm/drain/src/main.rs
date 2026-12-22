@@ -2,7 +2,7 @@
 //!
 //!   drain [--sim F] [--depth N] [--header N] [--self NAME]... [--mask NAME=REGEX]... [--no-default-masks] [--templates JSON]
 //!         [--cap N] [--examples N] [--raw-examples] [--top N] [--max-line BYTES] [--max-tokens N] [--minutes N] [--levels N]
-//!   drain --extract [--templates JSON] [--grep REGEX] [--limit N] [--first] [mask options as above]
+//!   drain --extract [--templates JSON] [--hash HASH]... [--grep REGEX] [--limit N] [--first] [--context N] [mask options as above]
 //!
 //! A probe feeds it a file (`pipe(["cat", log], ["drain"])`) or journal messages (`drain(stdin = ...)`). Nothing is
 //! kept between runs: the summary is of this window only.
@@ -47,6 +47,11 @@
 //! --extract: instead of a summary, the lines themselves, as they are (not masked: C22), that match any of the
 //! --templates and the --grep regex (either may be left out): `{"matched": N, "lines": [...]}` with the last
 //! --limit (20) of them, or the first with --first.
+//! --hash `sha256:...` (repeatable): lines whose template as the sensor's watcher computes it (`norm::template`,
+//! over the line as it is, unmasked) has that hash. A watcher's hit names a template only by its hash; this finds
+//! the lines it came from. With --context N, `"excerpts"` too: each kept match with the N lines before and after
+//! it, overlapping ones merged, `{"lines": [...], "match": [index in lines, ...]}`, because what surrounds a new
+//! line often explains it.
 //!
 //! Both say what they covered: `"span": {"lines_read", "first_time", "last_time"}` (the times as written in the
 //! first and last lines that have one; null when no line has a time).
@@ -183,6 +188,8 @@ fn label(v: &str) -> bool {
 struct Settings {
     extract: bool,
     grep: Option<Regex>,
+    hashes: Vec<String>,
+    context: usize,
     limit: usize,
     first: bool,
     sim: f64,
@@ -437,29 +444,46 @@ fn minute(masks: &[Mask], line: &str) -> Option<String> {
 
 fn extract(input: &str, s: &Settings) -> Result<Value, String> {
     let m = s.templates.as_deref().map(Curated::new).transpose()?;
-    let mut matched = 0u64;
-    let mut kept = std::collections::VecDeque::new();
-    for raw in input.lines() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        if raw.trim().is_empty() || raw.len() > s.max_line {
-            continue;
-        }
-        if s.grep.as_ref().is_some_and(|g| !g.is_match(raw)) {
-            continue;
-        }
-        if m.as_ref().is_some_and(|m| m.match_line(&mask(&s.masks, raw)).is_none()) {
-            continue;
-        }
-        matched += 1;
-        if s.first && kept.len() >= s.limit {
-            continue;
-        }
-        kept.push_back(raw.to_string());
-        if kept.len() > s.limit {
-            kept.pop_front();
+    let lines: Vec<&str> = input
+        .lines()
+        .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
+        .filter(|raw| !raw.trim().is_empty() && raw.len() <= s.max_line)
+        .collect();
+    let hit = |raw: &str| {
+        s.grep.as_ref().map_or(true, |g| g.is_match(raw))
+            && m.as_ref().map_or(true, |m| m.match_line(&mask(&s.masks, raw)).is_some())
+            && (s.hashes.is_empty() || s.hashes.contains(&norm::template::hash(&norm::template::template(raw))))
+    };
+    let all: Vec<usize> = (0..lines.len()).filter(|&i| hit(lines[i])).collect();
+    let kept: &[usize] = if s.first { &all[..all.len().min(s.limit)] } else { &all[all.len().saturating_sub(s.limit)..] };
+    let mut v = json!({
+        "matched": all.len(),
+        "lines": kept.iter().map(|&i| lines[i]).collect::<Vec<_>>(),
+        "span": span(input, &s.masks),
+    });
+    if s.context > 0 {
+        v["excerpts"] = Value::Array(excerpts(&lines, kept, s.context));
+    }
+    Ok(v)
+}
+
+/// Each match with `n` lines either side; excerpts that would overlap or touch are merged into one.
+fn excerpts(lines: &[&str], kept: &[usize], n: usize) -> Vec<Value> {
+    let mut ranges: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for &i in kept {
+        let (lo, hi) = (i.saturating_sub(n), (i + n).min(lines.len() - 1));
+        match ranges.last_mut() {
+            Some(r) if lo <= r.1 + 1 => {
+                r.1 = r.1.max(hi);
+                r.2.push(i);
+            }
+            _ => ranges.push((lo, hi, vec![i])),
         }
     }
-    Ok(json!({"matched": matched, "lines": kept, "span": span(input, &s.masks)}))
+    ranges
+        .into_iter()
+        .map(|(lo, hi, at)| json!({"lines": lines[lo..=hi], "match": at.iter().map(|i| i - lo).collect::<Vec<_>>()}))
+        .collect()
 }
 
 fn summarize(input: &str, s: &Settings) -> Result<Value, String> {
@@ -533,6 +557,8 @@ fn parse(args: &[String]) -> Result<Settings, String> {
     let mut s = Settings {
         extract: false,
         grep: None,
+        hashes: Vec::new(),
+        context: 0,
         limit: 20,
         first: false,
         sim: 0.4,
@@ -570,6 +596,8 @@ fn parse(args: &[String]) -> Result<Settings, String> {
             "--extract" => s.extract = true,
             "--first" => s.first = true,
             "--limit" => s.limit = num(val()?)?,
+            "--hash" => s.hashes.push(val()?.clone()),
+            "--context" => s.context = num(val()?)?,
             "--grep" => s.grep = Some(Regex::new(val()?).map_err(|e| format!("--grep: {e}"))?),
             "--no-default-masks" => s.masks.clear(),
             "--self" => selves.push(val()?.clone()),
@@ -759,6 +787,35 @@ mod tests {
         let v = run(log, &["--extract", "--grep", "root|oracle", "--limit", "1", "--first"]);
         assert_eq!(v["matched"], 2);
         assert_eq!(v["lines"], json!(["Jul  1 10:00:01 h sshd[2]: Accepted password for root from 10.0.0.2"]));
+    }
+
+    #[test]
+    fn hashes_find_the_lines_a_watcher_hit_came_from() {
+        let log = "10:00:00 GET /orders/1 200\n\
+                   10:00:01 GET /orders/2 200\n\
+                   10:00:02 upstream timed out (110: Connection timed out)\n\
+                   10:00:03 GET /orders/3 200\n\
+                   10:00:04 GET /orders/4 200\n\
+                   10:00:05 GET /orders/5 200\n";
+        let h = norm::template::hash(&norm::template::template("10:00:09 upstream timed out (110: Connection timed out)"));
+        let v = run(log, &["--extract", "--hash", &h]);
+        assert_eq!(v["matched"], 1);
+        assert_eq!(v["lines"], json!(["10:00:02 upstream timed out (110: Connection timed out)"]));
+        assert!(v.get("excerpts").is_none());
+        let v = run(log, &["--extract", "--hash", &h, "--context", "1"]);
+        assert_eq!(v["excerpts"], json!([{"lines": ["10:00:01 GET /orders/2 200",
+            "10:00:02 upstream timed out (110: Connection timed out)", "10:00:03 GET /orders/3 200"], "match": [1]}]));
+        let v = run(log, &["--extract", "--hash", "sha256:0000000000000000"]);
+        assert_eq!(v["matched"], 0);
+    }
+
+    #[test]
+    fn excerpts_merge_and_stop_at_the_edges() {
+        let lines = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert_eq!(excerpts(&lines, &[0, 2, 7], 1), vec![
+            json!({"lines": ["a", "b", "c", "d"], "match": [0, 2]}),
+            json!({"lines": ["g", "h"], "match": [1]}),
+        ]);
     }
 
     #[test]

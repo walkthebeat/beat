@@ -1489,7 +1489,7 @@ print("nic", "{nic}:" in open("/proc/net/dev").read())
                 Err(e) => bad.push(format!("pack {name}: {}: {}", e.kind, e.message)),
             }
         }
-        if names != 7 { bad.push(format!("the default pack has {names} probes, this test expected 7 host probes")); }
+        if names != 8 { bad.push(format!("the default pack has {names} probes, this test expected 8 host probes")); }
 
         let _ = other.kill();
         let _ = other.wait();

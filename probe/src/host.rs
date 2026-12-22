@@ -59,6 +59,7 @@ pub struct JournalOptions {
     pub kernel: bool,
     pub unit: Option<String>,
     pub since: Option<String>,
+    pub until: Option<String>,
     pub grep: Option<String>,
     pub limit: usize,
 }
