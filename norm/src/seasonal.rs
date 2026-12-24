@@ -55,6 +55,11 @@ impl Seasonal {
         }
     }
 
+    /// What it expects at `t`, and since when a departure lasts; None while it learns its period.
+    pub(crate) fn expect(&self, t: u64) -> Option<(f64, Option<u64>)> {
+        self.learn.is_none().then(|| (self.a + self.b + self.c[self.slot(t)], self.dev.as_ref().map(|d| d.since)))
+    }
+
     fn slot(&self, t: u64) -> usize {
         ((t / self.slot_s) % self.c.len() as u64) as usize
     }

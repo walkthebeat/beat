@@ -1,7 +1,7 @@
 //! `beat-sensor watch`: checks an order and runs the watcher (watch.rs) in its sandbox until the order expires.
 //!
 //!   beat-sensor watch --order FILE --probe PATH [--bpf-tools DIR] [--question-user U] [--journalctl PATH] [--tail PATH]
-//!                     [--systemd DIR] [--unit-property P]... [--observations FILE]
+//!                     [--systemd DIR] [--unit-property P]... [--observations FILE] [--series DIR]
 //!
 //! The hits go to stdout. As root: it starts systemd units. docs/security.md, "What a watchpoint can do", says what
 //! holds and why.
@@ -14,8 +14,9 @@
 //! Their streams are named pipes that the unit's own process opens (`beat-sensor watch-io`, then the program). Handing
 //! ours to systemd (`systemd-run --pipe`) fails where SELinux is enforcing: it does not let the bus carry a service's
 //! file descriptors, and the bus closes the connection.
-//! Neither can write to the host, open a connection or signal a process that is not its own user's. Their file system
-//! is empty but for programs, /proc, /sys, and what visible() binds.
+//! Neither can write to the host, but for the watcher's series directory (`--series`: its own two files of the last two
+//! hours), open a connection or signal a process that is not its own user's. Their file system is empty but for
+//! programs, /proc, /sys, and what visible() binds.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,6 +52,7 @@ struct Options {
     systemd: PathBuf,
     unit_props: Vec<String>,
     observations: Option<PathBuf>,
+    series: Option<PathBuf>,
 }
 
 fn parse(argv: &[String]) -> anyhow::Result<Options> {
@@ -58,7 +60,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Options> {
     let mut o = Options {
         order: PathBuf::new(), probe: PathBuf::new(), bpf_tools: None, user: "beat-question".into(),
         journalctl: "/usr/bin/journalctl".into(), tail: "/usr/bin/tail".into(), systemd: "/usr/bin".into(),
-        unit_props: Vec::new(), observations: None,
+        unit_props: Vec::new(), observations: None, series: None,
     };
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -73,6 +75,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Options> {
             "--systemd" => o.systemd = val()?.into(),
             "--unit-property" => o.unit_props.push(val()?),
             "--observations" => o.observations = Some(val()?.into()),
+            "--series" => o.series = Some(val()?.into()),
             _ => bail!("unknown argument {a}: see sensor/src/watch_unit.rs"),
         }
     }
@@ -95,6 +98,13 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).with_context(|| p.display().to_string())?;
         std::os::unix::fs::chown(p, Some(uid), None)?;
+    }
+    if let Some(d) = &o.series {
+        // The watcher's own, written by it and read by questions, which run as the same user (watch.rs `Series`).
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).with_context(|| d.display().to_string())?;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+        std::os::unix::fs::chown(d, Some(uid), None)?;
     }
 
     stop(&o.systemd).await; // one left by a `beat-sensor watch` that was killed
@@ -126,6 +136,11 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         let p = absolute(p)?;
         props.push(format!("BindPaths={}", word(&p)?));
         args.extend(["--observations".into(), p.display().to_string()]);
+    }
+    if let Some(d) = &o.series {
+        let d = absolute(d)?;
+        props.push(format!("BindPaths={}", word(&d)?));
+        args.extend(["--series".into(), d.display().to_string()]);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut watcher = Unit::start(&o, &pipes, WATCH, props, &args, between.as_deref(), Out::Copy(Box::new(tokio::io::stdout())),

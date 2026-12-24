@@ -230,6 +230,9 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
         .and_then(|d| seal::check_deny(&d, &seal::read_keys(&roots).ok()?).map_err(|e| eprintln!("--deny: {e}")).ok())
         .unwrap_or_default();
     let probe = probe.context("--probe is required")?;
+    // Beside the order: each series' last two hours, written by the watcher (watch.rs `Series`). The state directory
+    // is the sensor's own (0700), so a question sees the series at watch::SERIES_SEEN, bound read-only.
+    let series = order_file.as_ref().and_then(|f| f.parent()).map(|d| d.join("series"));
     let orders = match (order_file, &question_user, &bwrap) {
         (Some(f), Some((user, _)), None) if sandbox.is_some() => {
             let mut args = vec!["--probe".to_string(), probe.display().to_string(), "--question-user".into(), user.clone(),
@@ -240,6 +243,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
             path("--journalctl", &journalctl);
             path("--tail", &tail);
             path("--bpf-tools", &bpf_tools);
+            path("--series", &series);
             args.extend(unit_props.iter().flat_map(|p| ["--unit-property".to_string(), p.clone()]));
             Some(orders::Orders::new(f, args, systemd.clone()))
         }
@@ -249,6 +253,11 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
         }
         (None, ..) => None,
     };
+    let mut question_props = unit_props.clone();
+    if let (Some(_), Some(d)) = (&orders, &series) {
+        let d = d.to_str().and_then(runner::bind_word).context("the order's directory: systemd cannot express it")?;
+        question_props.push(format!("BindReadOnlyPaths=-{d}:{}", watch::SERIES_SEEN)); // "-": none before the first order
+    }
     Ok(Config {
         orders,
         key: seal::read_signing(&key).with_context(|| format!("--key {}", key.display()))?,
@@ -283,7 +292,7 @@ fn parse(argv: &[String]) -> anyhow::Result<Config> {
             sandbox,
             secret_mounts_denied: Default::default(),
             hide: vec![key.clone()],
-            unit_props,
+            unit_props: question_props,
             systemd,
             walk: tokio::sync::watch::Sender::new(None),
             walk_error: Default::default(),

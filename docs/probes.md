@@ -235,6 +235,11 @@ emit_log_summary(name, summary, source="drain")        # records: log:<name>#<te
   keeps the lines whose hash matches, so nothing maps hashes to lines on the host and the text comes back only
   through a probe, past the secret check like any answer. `context=N` adds the lines around each match, marked,
   because what surrounds a new line often explains it. The `log-new-kind` pack asks this of one hit (2026-12-18).
+- **What a series did since a hit.** The one thing kept on the sensor between questions: the watcher's series files,
+  each interval's value of every series it models and what the model expected, for the last two hours
+  (`docs/security.md`, "Series files"). The `series-since` pack reads them with `read()`: for one series (`watchpoint`,
+  `key`, `since`), its intervals, whether it departs now and since when; with no `watchpoint`, every series that departs
+  now (2026-12-24).
 - **Gregg's 60-second checklist**: two built-ins in Starlark over `sample()`
   (`probe/src/checklist.star`, defined on every sensor). `checklist(seconds=5, top=10, cgroup_depth=4)` returns the
   USE method's reading (`use`: per resource, utilization, saturation, errors, as text) and its numbers: load, CPU

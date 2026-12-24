@@ -1,11 +1,13 @@
 //! The watcher: runs standing orders on the host's own sources with norm's engine and writes the hits.
 //!
-//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--observations FILE]
+//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--observations FILE] [--series DIR]
 //!
 //! `beat-sensor watch` starts it in its sandbox (watch_unit.rs); it is not for running by hand. Hits go to stdout, one
 //! JSON line each (norm's `Hit`). With `--exec`, execsnoop's lines come in on stdin, from a unit of its own. With
 //! `--observations`, everything it saw is appended to FILE too, one JSON line each, so a real host can be replayed
-//! through norm offline (`norm/examples/run.rs`). The sensor starts it for the order it holds and sends the hits (orders.rs).
+//! through norm offline (`norm/examples/run.rs`). With `--series`, each interval's value of every series, and what its
+//! model expected, goes to DIR for the last two hours (`Series`): what a question reads to say what a series did since
+//! a hit (beat's series-since pack). The sensor starts it for the order it holds and sends the hits (orders.rs).
 //!
 //! Sources, each observation tagged with the source's name, which is what an order's watchpoints name:
 //!   log          every journal entry: unit, level, template (each token holding a digit, and quoted text, masked)
@@ -59,6 +61,9 @@ const FIELD_MAX: usize = 256;
 /// A source's line longer than this is cut, for the same reason.
 const LINE_MAX: usize = 64 << 10;
 
+/// Where a question sees the watcher's series directory (main.rs binds it read-only into every question's unit).
+pub const SERIES_SEEN: &str = "/run/beat-series";
+
 /// How the line starts that says the watcher is up: the sensor waits for it (orders.rs).
 pub const STARTED: &str = "watch: order";
 
@@ -73,6 +78,7 @@ pub fn read_order(path: &Path) -> anyhow::Result<Order> {
 
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let (mut order_path, mut journalctl, mut tail, mut keep, mut exec) = (None, None, None, None::<PathBuf>, false);
+    let mut series_dir = None::<PathBuf>;
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().map(PathBuf::from).with_context(|| format!("{a} needs a value"));
@@ -81,6 +87,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             "--journalctl" => journalctl = Some(val()?),
             "--tail" => tail = Some(val()?),
             "--observations" => keep = Some(val()?),
+            "--series" => series_dir = Some(val()?),
             "--exec" => exec = true,
             _ => anyhow::bail!("watch-run: unknown argument {a}: `beat-sensor watch` starts it"),
         }
@@ -123,6 +130,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             .with_context(|| format!("opening {}", p.display()))?)),
         None => None,
     };
+    let mut series = series_dir.map(|d| Series { dir: d, hour: None, file: None });
     let mut out = std::io::stdout();
     let mut sampler = Sampler::default();
     sampler.sample(now()); // the first deltas start here
@@ -154,6 +162,9 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
                     emit(&mut out, quota.pass(engine.observe(&obs)))?;
                 }
                 emit(&mut out, quota.pass(engine.interval(close)))?;
+                if let Some(s) = series.as_mut() {
+                    s.write(close, engine.points())?;
+                }
                 emit(&mut out, quota.interval(version, close))?;
                 if let Some(k) = keep.as_mut() {
                     k.flush()?;
@@ -183,6 +194,37 @@ fn emit(out: &mut std::io::Stdout, hits: Vec<norm::Hit>) -> anyhow::Result<()> {
 fn egress(hit: &mut norm::Hit) {
     if let Some(t) = hit.key.get_mut("template") {
         *t = norm::template::hash(t);
+    }
+}
+
+/// The last two hours of every series: one line per interval, `{"t", "points": [norm::Point...]}`, in two files of an
+/// hour each (`a.jsonl` for even hours, `b.jsonl` for odd), the older one emptied when its hour comes again. So the
+/// files never hold more than two hours, and their size is bounded by the order's keys.
+struct Series {
+    dir: PathBuf,
+    hour: Option<u64>,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+impl Series {
+    fn write(&mut self, t: u64, points: &[norm::Point]) -> anyhow::Result<()> {
+        let hour = t / 3600;
+        if self.hour != Some(hour) || self.file.is_none() {
+            let path = self.dir.join(if hour % 2 == 0 { "a.jsonl" } else { "b.jsonl" });
+            let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            (self.hour, self.file) = (Some(hour), Some(std::io::BufWriter::new(f)));
+        }
+        let mut points = points.to_vec();
+        for p in &mut points {
+            if let Some(t) = p.key.get_mut("template") {
+                *t = norm::template::hash(t); // as in a hit: a question that needs the text finds it by the hash
+            }
+        }
+        let f = self.file.as_mut().expect("opened above");
+        writeln!(f, "{}", serde_json::json!({"t": t, "points": points}))?;
+        f.flush()?;
+        Ok(())
     }
 }
 
@@ -559,6 +601,24 @@ mod tests {
                    ("log", "/var/log/a.log", "err"));
         assert_eq!(o.fields["template"], "<*> <*> ERROR <*> orders: payment timeout for <*>");
         assert_eq!(log_line("x", "plain text", 5).fields["level"], "info");
+    }
+
+    #[test]
+    fn series_keep_two_hours_in_two_files() {
+        let dir = std::env::temp_dir().join(format!("beat-series-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Series { dir: dir.clone(), hour: None, file: None };
+        let point = |x: f64| norm::Point { watchpoint: "levels".into(), x, expected: Some(1.0), since: None,
+            key: [("unit".to_string(), "app".to_string()), ("template".to_string(), "order <*> created".to_string())].into() };
+        for (t, x) in [(7200, 1.0), (7260, 2.0), (10800, 3.0), (14400, 4.0)] {
+            s.write(t, &[point(x)]).unwrap();
+        }
+        let a = std::fs::read_to_string(dir.join("a.jsonl")).unwrap();
+        let b = std::fs::read_to_string(dir.join("b.jsonl")).unwrap();
+        assert_eq!(a.lines().count(), 1, "hour 4 emptied hour 2's file: {a}");
+        assert!(a.contains(r#""t":14400"#) && b.contains(r#""t":10800"#));
+        assert!(!a.contains("created") && a.contains("sha256:"), "templates leave as hashes here too: {a}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

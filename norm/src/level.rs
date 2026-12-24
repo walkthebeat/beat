@@ -23,6 +23,11 @@ impl Level {
         Level { mean, var, dev: None }
     }
 
+    /// What it expects now, and since when a departure lasts.
+    pub(crate) fn expect(&self) -> (f64, Option<u64>) {
+        (self.mean, self.dev.as_ref().map(|d| d.since))
+    }
+
     pub(crate) fn observe(&mut self, t: u64, x: f64, spec: &CounterSpec, s: &Settings) -> Option<Change> {
         let d = x - self.mean;
         // The spread, never below what the floor implies: a flat counter's sd of 0 must not make every wobble news.

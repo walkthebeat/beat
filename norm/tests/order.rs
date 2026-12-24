@@ -86,3 +86,37 @@ fn each_trigger_hits_on_its_own_change() {
     let config = hits.iter().find(|r| r.watchpoint == "config").unwrap();
     assert_eq!((config.who.as_deref(), config.count), (Some("sam"), Some(1)));
 }
+
+#[test]
+fn each_interval_says_what_each_series_measured_and_what_was_expected() {
+    let order: Order = serde_json::from_str(ORDER).unwrap();
+    let mut engine = Engine::new(order);
+    let mut at = |engine: &mut Engine, m: u64, errors: usize| {
+        let t = m * 60;
+        for _ in 0..10 {
+            engine.observe(&obs(t, "app-log", &[("level", "INFO"), ("template", "order # created")], None));
+        }
+        for _ in 0..errors {
+            engine.observe(&obs(t, "app-log", &[("level", "ERROR"), ("template", "pool exhausted")], None));
+        }
+        engine.interval(t + 59);
+        engine.points().to_vec()
+    };
+    let first = at(&mut engine, 0, 0);
+    let info = first.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "INFO").unwrap();
+    assert_eq!((info.x, info.expected, info.since), (10.0, None, None), "nothing is expected while it learns");
+    for m in 1..100 {
+        at(&mut engine, m, 0);
+    }
+    let quiet = at(&mut engine, 100, 0);
+    let info = quiet.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "INFO").unwrap();
+    assert_eq!((info.x, info.expected, info.since), (10.0, Some(10.0), None));
+    let burst = at(&mut engine, 101, 30);
+    let error = burst.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "ERROR").unwrap();
+    assert_eq!((error.x, error.since), (30.0, Some(101 * 60 + 59)), "a departure says since when");
+    let share = burst.iter().find(|p| p.watchpoint == "errors").unwrap();
+    assert_eq!(share.x, 0.75);
+    let still = at(&mut engine, 102, 30);
+    let error = still.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "ERROR").unwrap();
+    assert_eq!(error.since, Some(101 * 60 + 59), "and keeps saying it while it lasts");
+}

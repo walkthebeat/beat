@@ -151,7 +151,7 @@ Five things hold for every watchpoint, whatever its order says:
 | It | Means | Held by |
 | --- | --- | --- |
 | **picks from closed sources** | log lines (the journal, and log files the order names), programs started, logins, services ending, out-of-memory kills, CPU, memory, memory per service, disk traffic; and only the fields each source has | the sensor, before it runs (`norm/src/bounds.rs` `check`; `sensor/src/watch.rs` `SOURCES`) |
-| **changes nothing** | it cannot write to the host, open a connection, or signal a process that is not its own user's | the kernel, through two systemd units (below) |
+| **changes nothing** | it cannot write to the host (but for its own two series files, below), open a connection, or signal a process that is not its own user's | the kernel, through two systemd units (below) |
 | **has a fixed cost** | memory, CPU, and hits an hour have ceilings | systemd for memory and CPU, the sensor for the rest (below) |
 | **says little** | a hit says which watchpoint, when, which condition and by how much, and names the key: a program's path, a unit, a user, an address, a log file. Never a program's arguments or a file's content. The shape of a log line leaves as a hash | the sensor (`egress`) |
 | **ends** | an order names its owner and when it expires, at most 30 days ahead | the watcher, and systemd a minute later (`RuntimeMaxSec`) |
@@ -188,6 +188,13 @@ namespace of their own with no IP or packet sockets, and a file system that is e
   unit that holds it runs one fixed program, and reads nothing an outsider wrote but programs' names.
 - **Log files.** One that the secret patterns name is refused (the rule `read()` has), and so is one whose directory
   holds a secret the live check finds, or is as wide as `/etc`, or which is a link out of its directory.
+- **Series files.** The watcher writes each interval's value of every series, and what its model expected, to
+  `/var/lib/beat-sensor/state/series/` (`a.jsonl`, `b.jsonl`: an hour each, so two hours at most), bound read-only into
+  each question as `/run/beat-series`. It is the one
+  directory it may write, bound into its unit, `0700` and owned by `beat-question`, so questions (the same user) read it
+  and nobody else does. It holds what a hit names (units, levels, devices, programs' paths) and numbers; a template
+  as its hash. It leaves the host only in a question's answer (the `series-since` pack), past the secret check like
+  any answer. Its size is bounded by the order's keys: about 24 MB at 10 000 series.
 - **A source that ends, ends the watcher.** One that went on without it would be blind and not say so.
 - **One watcher a host:** the units' names are fixed, so a second start replaces the first. The units outlive a
   `beat-sensor watch` that is killed outright, until the next start or the order's end.
