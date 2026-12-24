@@ -28,6 +28,11 @@ impl Sparse {
         Sparse { rate, n, seen, dev: None }
     }
 
+    /// What it expects now, and since when a departure lasts.
+    pub(crate) fn expect(&self) -> (f64, Option<u64>) {
+        (self.rate, self.dev.as_ref().map(|d| d.since))
+    }
+
     /// A counter that appeared after warm-up: nothing seen yet.
     pub(crate) fn unseen(s: &Settings) -> Self {
         Sparse::from_warmup(s.warmup, 0.0, false)

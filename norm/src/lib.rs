@@ -18,7 +18,7 @@ pub mod template;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Hit, Trigger, Watchpoint};
+pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Hit, Point, Trigger, Watchpoint};
 
 use hourly::Hourly;
 use level::Level;
@@ -243,6 +243,15 @@ impl Counter {
         }
     }
 
+    fn expect(&self, t: u64) -> Option<(f64, Option<u64>)> {
+        match &self.state {
+            State::Warming(_) => None,
+            State::Level(m) => Some(m.expect()),
+            State::Sparse(m) => Some(m.expect()),
+            State::Seasonal(m) => m.expect(t),
+        }
+    }
+
     fn model(&self) -> Option<Model> {
         match self.state {
             State::Warming(_) => None,
@@ -341,6 +350,14 @@ impl Norm {
         match name.strip_prefix("rate ").and_then(|k| self.events.get(k)) {
             Some(e) => e.rate.model(),
             None => self.counters.get(name)?.model(),
+        }
+    }
+
+    /// What a counter (or `rate <event key>`) expects at `t`, and since when it departs; None while it learns.
+    pub fn expect(&self, name: &str, t: u64) -> Option<(f64, Option<u64>)> {
+        match name.strip_prefix("rate ").and_then(|k| self.events.get(k)) {
+            Some(e) => e.rate.expect(t),
+            None => self.counters.get(name)?.expect(t),
         }
     }
 

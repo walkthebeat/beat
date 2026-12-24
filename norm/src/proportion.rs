@@ -31,6 +31,11 @@ impl Proportion {
         (self.matched / s.alpha + 0.5) / (self.total / s.alpha + 1.0)
     }
 
+    /// The share it expects now, and since when a departure lasts.
+    pub(crate) fn expect(&self, s: &Settings) -> (f64, Option<u64>) {
+        (self.p(s), self.dev.as_ref().map(|d| d.since))
+    }
+
     /// One interval: `m` matches out of `n` observations.
     pub(crate) fn observe(&mut self, t: u64, m: f64, n: f64, spec: &CounterSpec, s: &Settings) -> Option<Change> {
         if n <= 0.0 {

@@ -168,11 +168,26 @@ pub struct Hit {
     pub count: Option<u64>,
 }
 
+/// One series' value in the interval just closed, and what its model expected (None while it learns), with the
+/// time its departure began if one lasts. Kept on the host for the last hours, so that a question can say what a
+/// series did since a hit (the watcher's series files).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub watchpoint: String,
+    pub key: BTreeMap<String, String>,
+    pub x: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
 /// Runs an order over observations.
 pub struct Engine {
     order: Order,
     start: Option<u64>,
     wires: Vec<Wire>,
+    points: Vec<Point>,
 }
 
 struct Wire {
@@ -202,11 +217,16 @@ const OTHER: &str = "*other*";
 impl Engine {
     pub fn new(order: Order) -> Self {
         let wires = order.watchpoints.iter().map(|wp| Wire::new(wp, &order.settings)).collect();
-        Engine { order, start: None, wires }
+        Engine { order, start: None, wires, points: Vec::new() }
     }
 
     pub fn order(&self) -> &Order {
         &self.order
+    }
+
+    /// The series' values of the interval `interval` last closed.
+    pub fn points(&self) -> &[Point] {
+        &self.points
     }
 
     /// One observation; `new` hits come at once, the rest when the interval closes.
@@ -273,6 +293,7 @@ impl Engine {
     /// Closes the interval ending at `t`: each key's measure goes through its model and triggers.
     pub fn interval(&mut self, t: u64) -> Vec<Hit> {
         let mut out = Vec::new();
+        self.points.clear();
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
             if let (Some(norm), Some(start)) = (&mut wire.norm, self.start) {
                 norm.begin(start);
@@ -309,6 +330,15 @@ impl Engine {
                     (Some(norm), None) => norm.counter(t, &name, x),
                     (None, None) => None,
                 };
+                let expect = match (&wire.norm, &wire.ratios) {
+                    (_, Some((shape, ratios))) => ratios.get(&name).map(|p| p.expect(&shape.settings)),
+                    (Some(norm), None) => norm.expect(&name, t),
+                    (None, None) => None,
+                };
+                self.points.push(Point {
+                    watchpoint: wp.id.clone(), key: k.fields.clone(), x: round(x),
+                    expected: expect.map(|e| round(e.0)), since: expect.and_then(|e| e.1),
+                });
                 {
                     let sig = sig.filter(|_| wp.trigger.departure.is_some());
                     if let Some(sig) = sig {
