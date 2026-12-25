@@ -166,8 +166,9 @@ def _main() -> None:
     sx.add_argument("sql")
     for x in (sl, ss, sa, sq, sx):
         x.add_argument("--json", action="store_true", help="print the API's JSON reply")
-    from . import order
+    from . import dispatch, order
     order.arguments(sub)
+    dispatch.arguments(sub)
     lg = sub.add_parser("logs", help="log summaries in a survey's answers (log_summary): templates across targets, "
                         "and a proposed curated set for the next question")
     lgs = lg.add_subparsers(dest="logs_cmd", required=True)
@@ -239,6 +240,10 @@ def _main() -> None:
 
     if a.cmd in ("order", "hits"):
         return order.main(a)
+
+    if a.cmd in ("dispatch", "episodes", "episode", "resolve", "notes"):
+        from . import dispatch
+        return dispatch.main(a)
 
     if a.cmd == "report":
         from . import report
