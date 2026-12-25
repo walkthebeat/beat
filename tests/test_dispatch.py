@@ -1,0 +1,62 @@
+"""`beat dispatch`, `beat episodes`, `beat episode`, `beat resolve`, `beat notes` against a fake service."""
+import pytest
+
+from beat import ask
+from test_order import beat
+
+EP = {"id": "E1", "opened": 1766553600.0, "last": 1766554200.0, "severity": "warning",
+      "about": [["api-3", "log-levels unit=api level=warn", []], ["db-2", "log-new-kind (sql)", ["t1"]]],
+      "answer": {"why": "declines grew on api-3"}, "resolved": None}
+
+
+@pytest.fixture
+def service(monkeypatch):
+    calls = []
+    cfg = {"on": False, "webhook": None, "brief": None, "neighbours": {}, "link": None, "last_moment": None,
+           "asks_day": 0, "cost_day": 0.0, "open": ["E1"]}
+
+    async def api(method, params=None, timeout=10):
+        calls.append((method, params))
+        if method == "dispatch.set":
+            cfg.update(params)
+            return cfg
+        if method == "dispatch.get":
+            return cfg
+        if method == "episodes.list":
+            return {"episodes": [EP]}
+        if method == "episode.get":
+            return {"episode": EP, "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
+                                                "notes": [], "answers": [{"why": "declines"}], "decision": "escalate",
+                                                "severity": "warning", "event": "called"}]}
+        if method == "episode.resolve":
+            return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
+        if method in ("notes.list", "note.retire"):
+            return {"notes": []}
+        raise AssertionError(method)
+    monkeypatch.setattr(ask, "api", api)
+    return calls
+
+
+def test_dispatch_is_turned_on_and_set(service, monkeypatch, capsys, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("three API servers in front of one database")
+    code, out = beat(monkeypatch, capsys, "dispatch", "set", "--brief", str(brief), "--webhook", "https://x.invalid/h")
+    assert code == 0 and service[0] == ("dispatch.set", {"brief": brief.read_text(), "webhook": "https://x.invalid/h"})
+    code, out = beat(monkeypatch, capsys, "dispatch", "on")
+    assert service[2] == ("dispatch.set", {"on": True})
+    assert "dispatch on" in out and "brief: 8 words" in out and "open: E1" in out
+
+
+def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
+    code, out = beat(monkeypatch, capsys, "episodes", "--open")
+    assert service[-1][0] == "episodes.list" and service[-1][1]["open"] is True
+    assert "E1" in out and "api-3 log-levels unit=api level=warn" in out
+    code, out = beat(monkeypatch, capsys, "episode", "E1")
+    assert "(called)" in out and "1 of 3" in out
+    code, out = beat(monkeypatch, capsys, "resolve", "E1", "--outcome", "nothing to fix", "--because", "usual",
+                     "--about", "api-3 log-levels unit=api level=warn")
+    assert service[-1] == ("episode.resolve", {"id": "E1", "outcome": "nothing to fix", "because": "usual",
+                                               "about": ["api-3 log-levels unit=api level=warn"]})
+    assert "note 7" in out
+    beat(monkeypatch, capsys, "notes", "retire", "7", "--because", "fixed in 41")
+    assert ("note.retire", {"id": 7, "because": "fixed in 41"}) in service

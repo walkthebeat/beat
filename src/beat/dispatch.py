@@ -1,0 +1,137 @@
+"""The dispatcher from the client: the service reads the hits of standing orders every few minutes, asks a model
+whether something must be fixed and how soon, and calls the org's webhook once per episode (what one escalation is
+about, until a person resolves it). `beat dispatch`, `beat episodes`, `beat episode`, `beat resolve` and `beat notes`
+call this. A resolution is kept as a note on what the episode was about, and the dispatcher reads it the next time the
+same things come up; a note is never wider than its episode (what holds more widely belongs in the brief)."""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+from . import ask
+
+OUTCOMES = ("nothing to fix", "fix later", "fixed")
+
+
+def when(t: float | None) -> str:
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M") if t else "-"
+
+
+def about_text(about: list) -> str:
+    return "; ".join(f"{h} {k}" for h, k, _ in about)
+
+
+def arguments(sub) -> None:
+    d = sub.add_parser("dispatch", help="the dispatcher: whether it runs, its brief, its webhook")
+    ds = d.add_subparsers(dest="dispatch_cmd", required=True)
+    leaves = [ds.add_parser("status", help="whether it runs, when it last looked, what it asked and spent in a day, "
+                            "what is open"),
+              ds.add_parser("on", help="start looking at the hits every few minutes"),
+              ds.add_parser("off", help="stop looking; episodes and notes stay")]
+    st = ds.add_parser("set", help="change its settings; only those given change")
+    st.add_argument("--brief", metavar="FILE", help="what the system is and what matters in it, in prose (- for stdin)")
+    st.add_argument("--webhook", metavar="URL", help="where it POSTs an episode called, grown, worse or resolved")
+    st.add_argument("--link", metavar="TEMPLATE", help="the link it puts in the webhook; {id} is the episode")
+    st.add_argument("--neighbours", metavar="FILE",
+                    help="a JSON file {host: [hosts one hop away]}: notes on neighbours are read too")
+    e = sub.add_parser("episodes", help="what the dispatcher escalated, newest first")
+    e.add_argument("--open", action="store_true", help="only the ones not resolved")
+    e.add_argument("--since", default="7d", help="90m, 6h, 2d, or a UTC time (default 7d)")
+    one = sub.add_parser("episode", help="one episode: each moment, what it saw and what it decided")
+    one.add_argument("id")
+    r = sub.add_parser("resolve", help="close an episode and say what it was; the dispatcher reads it next time")
+    r.add_argument("id")
+    r.add_argument("--outcome", required=True, choices=OUTCOMES)
+    r.add_argument("--because", required=True, help="what was found, in words the dispatcher can use next time")
+    r.add_argument("--about", action="append", metavar="'HOST KIND'",
+                   help="keep the note on these of the episode's things only (default: all of them); repeatable")
+    n = sub.add_parser("notes", help="the resolutions the dispatcher reads")
+    n.add_argument("--retired", action="store_true", help="also those no longer in use")
+    ns = n.add_subparsers(dest="notes_cmd")
+    rt = ns.add_parser("retire", help="stop the dispatcher reading a note: it no longer holds")
+    rt.add_argument("note", type=int)
+    rt.add_argument("--because", required=True)
+    for x in (*leaves, st, e, one, r, n, rt):
+        x.add_argument("--json", action="store_true", help="print the reply as JSON")
+
+
+def call(method: str, params: dict | None = None) -> dict:
+    return asyncio.run(ask.api(method, params or {}, 30))
+
+
+def main(a) -> None:
+    from .order import ago
+    out = lambda r: print(json.dumps(r, indent=1, ensure_ascii=False))
+    if a.cmd == "dispatch":
+        if a.dispatch_cmd in ("on", "off"):
+            call("dispatch.set", {"on": a.dispatch_cmd == "on"})
+        elif a.dispatch_cmd == "set":
+            p = {}
+            try:
+                if a.brief:
+                    p["brief"] = sys.stdin.read() if a.brief == "-" else Path(a.brief).read_text()
+                if a.neighbours:
+                    p["neighbours"] = json.loads(Path(a.neighbours).read_text())
+            except (OSError, ValueError) as ex:
+                raise SystemExit(f"error: {ex}")
+            p.update({k: v for k, v in (("webhook", a.webhook), ("link", a.link)) if v is not None})
+            if not p:
+                raise SystemExit("error: nothing to set")
+            call("dispatch.set", p)
+        r = call("dispatch.get")
+        if a.json:
+            return out(r)
+        print(f"dispatch {'on' if r['on'] else 'off'}, last looked {r['last_moment'] or 'never'}; "
+              f"a day: {r['asks_day']} moments asked, ${r['cost_day']:.2f}")
+        print(f"webhook: {r['webhook'] or 'none'}" + (f", link {r['link']}" if r.get("link") else ""))
+        print(f"brief: {len((r['brief'] or '').split())} words" if r["brief"] else "brief: none (`beat dispatch set --brief`)")
+        if r["open"]:
+            print(f"open: {', '.join(r['open'])}")
+        return
+    if a.cmd == "episodes":
+        since = dt.datetime.fromisoformat(ago(a.since).replace("Z", "+00:00")).timestamp()
+        r = call("episodes.list", {"since": since, "open": a.open})
+        if a.json:
+            return out(r)
+        for x in r["episodes"]:
+            res = x["resolved"]
+            print(f"{x['id']:5} {x['severity']:8} {when(x['opened'])} to {when(x['last'])}  "
+                  + (f"resolved: {res['outcome']}" if res else "open"))
+            print(f"      {about_text(x['about'])}")
+            print(f"      {x['answer'].get('why', '')}")
+        return
+    if a.cmd == "episode":
+        r = call("episode.get", {"id": a.id})
+        if a.json:
+            return out(r)
+        x = r["episode"]
+        print(f"{x['id']} {x['severity']}, opened {when(x['opened'])}, last {when(x['last'])}")
+        print(f"about: {about_text(x['about'])}")
+        if x["resolved"]:
+            res = x["resolved"]
+            print(f"resolved {when(res['at'])} by {res['by']}: {res['outcome']}, because {res['because']}")
+        for m in r["moments"]:
+            print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
+            print(f"  {m['answers'][0].get('why', '')}" if m["answers"] else "")
+            for k in m["picture"]:
+                print(f"  - {k.get('kind')}: {k.get('spread', '')}")
+        return
+    if a.cmd == "resolve":
+        r = call("episode.resolve", {"id": a.id, "outcome": a.outcome, "because": a.because, "about": a.about})
+        if a.json:
+            return out(r)
+        return print(f"{r['episode']} resolved; note {r['note']} on {'; '.join(r['about'])}")
+    if a.cmd == "notes":
+        if a.notes_cmd == "retire":
+            call("note.retire", {"id": a.note, "because": a.because})
+        r = call("notes.list", {"retired": a.retired})
+        if a.json:
+            return out(r)
+        for x in r["notes"]:
+            print(f"{x['id']:4} {when(x['resolved_t'])} {x['episode']} {x['outcome']}, by {x['author']}"
+                  + (f"  (retired: {x['retired']['because']})" if x["retired"] else ""))
+            print(f"     {about_text(x['about'])}")
+            print(f"     {x['because']}")
