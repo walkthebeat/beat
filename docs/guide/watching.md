@@ -158,7 +158,10 @@ No hits means nothing only where the state is `watching`.
 2. **Look for the ordinary explanation,** and check it: a deploy, a package upgrade, a person at work, a job that runs
    once a week.
 3. **Ask the host about what is left,** around the time of the hit. What started that program? What did the service
-   log just before? Do the other hosts of the tier look the same?
+   log just before? Do the other hosts of the tier look the same? For a number (a level, a count, a share), the host
+   keeps what each series did for at least the last hour (`series_s` in the heartbeat's `order`): ask `series-since`
+   with the hit's watchpoint and key and a time before it, and it says each interval's value, what was expected, and
+   since when it departs. Without a watchpoint, it lists every series departing now.
 4. **Conclude, with the evidence:** a fault, ordinary, or not known.
 5. **Improve the order.** If it was ordinary and will happen again, narrow the watchpoint or raise its floor. If a
    fault was seen late, or by luck, add the watchpoint that would have seen it.

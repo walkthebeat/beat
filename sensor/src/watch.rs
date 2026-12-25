@@ -63,6 +63,8 @@ const LINE_MAX: usize = 64 << 10;
 
 /// Where a question sees the watcher's series directory (main.rs binds it read-only into every question's unit).
 pub const SERIES_SEEN: &str = "/run/beat-series";
+/// How far back the series files reach at least: the hour before this one, whole (`Series`). The heartbeat says it.
+pub const SERIES_KEPT_S: u64 = 3600;
 
 /// How the line starts that says the watcher is up: the sensor waits for it (orders.rs).
 pub const STARTED: &str = "watch: order";
