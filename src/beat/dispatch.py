@@ -24,6 +24,11 @@ def about_text(about: list) -> str:
     return "; ".join(f"{h} {k}" for h, k, _ in about)
 
 
+def why(answer: dict) -> str:
+    """The model's answer in a line or two: what it suspects, and who is hurt."""
+    return "; ".join(f"{name}: {answer[k]}" for k, name in (("suspect", "suspect"), ("harm_now", "harm now")) if answer.get(k))
+
+
 def arguments(sub) -> None:
     d = sub.add_parser("dispatch", help="the dispatcher: whether it runs, its brief, its webhook")
     ds = d.add_subparsers(dest="dispatch_cmd", required=True)
@@ -37,6 +42,12 @@ def arguments(sub) -> None:
     st.add_argument("--link", metavar="TEMPLATE", help="the link it puts in the webhook; {id} is the episode")
     st.add_argument("--neighbours", metavar="FILE",
                     help="a JSON file {host: [hosts one hop away]}: notes on neighbours are read too")
+    cr = ds.add_parser("credential", help="certify the dispatcher's key with your org's root, so sensors run what it "
+                       "asks. The service made the key and keeps it; the root stays here. Until the credential ends, "
+                       "the service can ask your hosts any read-only question on its own")
+    cr.add_argument("--root", metavar="FILE", help="a file with the org root's line, or - for stdin; default: the root "
+                    "kept here, else you paste it (hidden)")
+    cr.add_argument("--days", type=int, default=30, help="how long it lasts (default 30, at most 90)")
     e = sub.add_parser("episodes", help="what the dispatcher escalated, newest first")
     e.add_argument("--open", action="store_true", help="only the ones not resolved")
     e.add_argument("--since", default="7d", help="90m, 6h, 2d, or a UTC time (default 7d)")
@@ -54,12 +65,30 @@ def arguments(sub) -> None:
     rt = ns.add_parser("retire", help="stop the dispatcher reading a note: it no longer holds")
     rt.add_argument("note", type=int)
     rt.add_argument("--because", required=True)
-    for x in (*leaves, st, e, one, r, n, rt):
+    for x in (*leaves, st, cr, e, one, r, n, rt):
         x.add_argument("--json", action="store_true", help="print the reply as JSON")
 
 
 def call(method: str, params: dict | None = None) -> dict:
     return asyncio.run(ask.api(method, params or {}, 30))
+
+
+def _certify(a) -> None:
+    """The root signs the public key the service gives, as a certificate request is signed: no private key moves."""
+    from . import seal
+    from .cli import the_root
+    if not 0 < a.days <= seal.MAX_MEMBER_LIFE_S // 86400:
+        raise SystemExit(f"error: --days: from 1 to {seal.MAX_MEMBER_LIFE_S // 86400}")
+    k = call("dispatch.key")
+    try:
+        seal.public_key(k["public"])  # refuses what is not an Ed25519 key
+        public = seal.unb64(k["public"])
+        root, root_name = the_root(a.root)
+    except (seal.Refused, ValueError) as ex:
+        raise SystemExit(f"error: {ex}")
+    # The name is ours, not the service's: it cannot get a credential in a person's name.
+    call("dispatch.credential", {"credential": seal.credential(root, root_name, "dispatcher", public,
+                                                               life=a.days * 86400)})
 
 
 def main(a) -> None:
@@ -81,11 +110,16 @@ def main(a) -> None:
             if not p:
                 raise SystemExit("error: nothing to set")
             call("dispatch.set", p)
+        elif a.dispatch_cmd == "credential":
+            _certify(a)
         r = call("dispatch.get")
         if a.json:
             return out(r)
         print(f"dispatch {'on' if r['on'] else 'off'}, last looked {r['last_moment'] or 'never'}; "
               f"a day: {r['asks_day']} moments asked, ${r['cost_day']:.2f}")
+        c = r.get("credential")
+        print(f"credential: until {when(c['not_after'])}, by root {c['issuer']}" if c
+              else "credential: none, so it cannot ask hosts (`beat dispatch credential`)")
         print(f"webhook: {r['webhook'] or 'none'}" + (f", link {r['link']}" if r.get("link") else ""))
         print(f"brief: {len((r['brief'] or '').split())} words" if r["brief"] else "brief: none (`beat dispatch set --brief`)")
         if r["open"]:
@@ -101,7 +135,7 @@ def main(a) -> None:
             print(f"{x['id']:5} {x['severity']:8} {when(x['opened'])} to {when(x['last'])}  "
                   + (f"resolved: {res['outcome']}" if res else "open"))
             print(f"      {about_text(x['about'])}")
-            print(f"      {x['answer'].get('why', '')}")
+            print(f"      {why(x['answer'])}")
         return
     if a.cmd == "episode":
         r = call("episode.get", {"id": a.id})
@@ -115,7 +149,7 @@ def main(a) -> None:
             print(f"resolved {when(res['at'])} by {res['by']}: {res['outcome']}, because {res['because']}")
         for m in r["moments"]:
             print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
-            print(f"  {m['answers'][0].get('why', '')}" if m["answers"] else "")
+            print(f"  {why(m['answers'][0])}" if m["answers"] else "")
             for k in m["picture"]:
                 print(f"  - {k.get('kind')}: {k.get('spread', '')}")
         return

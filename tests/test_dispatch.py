@@ -1,12 +1,13 @@
 """`beat dispatch`, `beat episodes`, `beat episode`, `beat resolve`, `beat notes` against a fake service."""
 import pytest
 
-from beat import ask
+from beat import ask, seal
 from test_order import beat
 
+KEY = seal.signing_key(bytes(range(32)))
 EP = {"id": "E1", "opened": 1766553600.0, "last": 1766554200.0, "severity": "warning",
       "about": [["api-3", "log-levels unit=api level=warn", []], ["db-2", "log-new-kind (sql)", ["t1"]]],
-      "answer": {"why": "declines grew on api-3"}, "resolved": None}
+      "answer": {"suspect": "decline_rate set to 0.4", "harm_now": "payments declined"}, "resolved": None}
 
 
 @pytest.fixture
@@ -20,13 +21,18 @@ def service(monkeypatch):
         if method == "dispatch.set":
             cfg.update(params)
             return cfg
+        if method == "dispatch.key":
+            return {"name": "alice", "public": seal.b64(seal.public_raw(KEY))}
+        if method == "dispatch.credential":
+            cfg["credential"] = seal.read_credential(params["credential"])
+            return cfg["credential"]
         if method == "dispatch.get":
             return cfg
         if method == "episodes.list":
             return {"episodes": [EP]}
         if method == "episode.get":
             return {"episode": EP, "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
-                                                "notes": [], "answers": [{"why": "declines"}], "decision": "escalate",
+                                                "notes": [], "answers": [{"suspect": "a setting"}], "decision": "escalate",
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
             return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
@@ -50,6 +56,7 @@ def test_dispatch_is_turned_on_and_set(service, monkeypatch, capsys, tmp_path):
 def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     code, out = beat(monkeypatch, capsys, "episodes", "--open")
     assert service[-1][0] == "episodes.list" and service[-1][1]["open"] is True
+    assert "suspect: decline_rate set to 0.4; harm now: payments declined" in out
     assert "E1" in out and "api-3 log-levels unit=api level=warn" in out
     code, out = beat(monkeypatch, capsys, "episode", "E1")
     assert "(called)" in out and "1 of 3" in out
@@ -60,3 +67,16 @@ def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     assert "note 7" in out
     beat(monkeypatch, capsys, "notes", "retire", "7", "--because", "fixed in 41")
     assert ("note.retire", {"id": 7, "because": "fixed in 41"}) in service
+
+
+def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):
+    root = seal.signing_key(bytes(32))
+    (tmp_path / "r1.key").write_text(seal.b64(seal.seed_of(root)))
+    code, out = beat(monkeypatch, capsys, "dispatch", "credential", "--root", str(tmp_path / "r1.key"), "--days", "7")
+    assert code == 0 and "credential: until" in out and "by root r1:" in out
+    cred = next(p for m, p in service if m == "dispatch.credential")["credential"]
+    c = seal.check_credential(cred, {"r1": root.public_key()})
+    assert c["key"] == seal.b64(seal.public_raw(KEY)) and c["not_after"] - c["not_before"] == 7 * 86400
+    assert c["name"] == "dispatcher", "never the name the service gives"
+    code, _ = beat(monkeypatch, capsys, "dispatch", "credential", "--root", str(tmp_path / "r1.key"), "--days", "91")
+    assert code != 0

@@ -1029,13 +1029,7 @@ def _creds(a) -> None:
         return
     try:
         if a.action == "init":
-            ring = seal.org_keys()
-            if a.root:
-                root, root_name = seal.read_root(a.root)
-            elif ring.exists():
-                root, root_name = ring.key(), ring.current()
-            else:
-                root, root_name = paste_root()
+            root, root_name = the_root(a.root)
             _, cred = seal.new_member(root, root_name, a.name, a.days * 86400)
             c = seal.read_credential(cred)
         else:
@@ -1053,6 +1047,13 @@ def _creds(a) -> None:
         return
     pinned = sorted(h for h, e in live.items() if c["issuer"] in (e.get("roots") or []))
     print(f"  its root is pinned by {len(pinned)} of {len(live)} live sensors")
+
+
+def the_root(file: str | None) -> tuple:
+    """(the root's key, its name): from `file` (--root), else the one kept here, else pasted."""
+    from . import seal
+    ring = seal.org_keys()
+    return seal.read_root(file) if file else (ring.key(), ring.current()) if ring.exists() else paste_root()
 
 
 def paste_root() -> tuple:
