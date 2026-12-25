@@ -24,6 +24,11 @@ def about_text(about: list) -> str:
     return "; ".join(f"{h} {k}" for h, k, _ in about)
 
 
+def why(answer: dict) -> str:
+    """The model's answer in a line or two: what it suspects, and who is hurt."""
+    return "; ".join(f"{name}: {answer[k]}" for k, name in (("suspect", "suspect"), ("harm_now", "harm now")) if answer.get(k))
+
+
 def arguments(sub) -> None:
     d = sub.add_parser("dispatch", help="the dispatcher: whether it runs, its brief, its webhook")
     ds = d.add_subparsers(dest="dispatch_cmd", required=True)
@@ -130,7 +135,7 @@ def main(a) -> None:
             print(f"{x['id']:5} {x['severity']:8} {when(x['opened'])} to {when(x['last'])}  "
                   + (f"resolved: {res['outcome']}" if res else "open"))
             print(f"      {about_text(x['about'])}")
-            print(f"      {x['answer'].get('why', '')}")
+            print(f"      {why(x['answer'])}")
         return
     if a.cmd == "episode":
         r = call("episode.get", {"id": a.id})
@@ -144,7 +149,7 @@ def main(a) -> None:
             print(f"resolved {when(res['at'])} by {res['by']}: {res['outcome']}, because {res['because']}")
         for m in r["moments"]:
             print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
-            print(f"  {m['answers'][0].get('why', '')}" if m["answers"] else "")
+            print(f"  {why(m['answers'][0])}" if m["answers"] else "")
             for k in m["picture"]:
                 print(f"  - {k.get('kind')}: {k.get('spread', '')}")
         return

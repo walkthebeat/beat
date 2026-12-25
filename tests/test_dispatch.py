@@ -7,7 +7,7 @@ from test_order import beat
 KEY = seal.signing_key(bytes(range(32)))
 EP = {"id": "E1", "opened": 1766553600.0, "last": 1766554200.0, "severity": "warning",
       "about": [["api-3", "log-levels unit=api level=warn", []], ["db-2", "log-new-kind (sql)", ["t1"]]],
-      "answer": {"why": "declines grew on api-3"}, "resolved": None}
+      "answer": {"suspect": "decline_rate set to 0.4", "harm_now": "payments declined"}, "resolved": None}
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def service(monkeypatch):
             return {"episodes": [EP]}
         if method == "episode.get":
             return {"episode": EP, "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
-                                                "notes": [], "answers": [{"why": "declines"}], "decision": "escalate",
+                                                "notes": [], "answers": [{"suspect": "a setting"}], "decision": "escalate",
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
             return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
@@ -56,6 +56,7 @@ def test_dispatch_is_turned_on_and_set(service, monkeypatch, capsys, tmp_path):
 def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     code, out = beat(monkeypatch, capsys, "episodes", "--open")
     assert service[-1][0] == "episodes.list" and service[-1][1]["open"] is True
+    assert "suspect: decline_rate set to 0.4; harm now: payments declined" in out
     assert "E1" in out and "api-3 log-levels unit=api level=warn" in out
     code, out = beat(monkeypatch, capsys, "episode", "E1")
     assert "(called)" in out and "1 of 3" in out
