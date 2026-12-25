@@ -156,7 +156,10 @@ impl Orders {
         json!({"version": held.map(|t| t.order.version), "owner": held.map(|t| t.order.owner.clone()),
                "state": s.phase, "why": s.why, "restarts": s.restarts,
                "refused": s.refused.as_ref().map(|(version, why)| json!({"version": version, "why": why})),
-               "waiting": self.waiting.lock().unwrap().hits.len()})
+               "waiting": self.waiting.lock().unwrap().hits.len(),
+               // A question may read what each series did this far back (`series-since` in the pack): clients know a
+               // host has the history before asking.
+               "series_s": crate::watch::SERIES_KEPT_S})
     }
 
     fn held(&self) -> Option<Arc<Taken>> {
@@ -617,6 +620,7 @@ mod tests {
         // Across a restart too, and when a member has ended it.
         let again = host.orders();
         assert_eq!((&again.heartbeat()["version"], &again.heartbeat()["state"]), (&json!(NOW - 4), &json!("starting")));
+        assert_eq!(again.heartbeat()["series_s"], 3600, "a client knows the host keeps what each series did");
         assert!(host.take(&again, version(NOW - 5)).unwrap_err().contains("older"));
         assert!(host.trust(|t| again.standing(t, NOW)).is_some());
         host.take(&again, host.signed(|o| { o["version"] = (NOW - 3).into(); o["watchpoints"] = json!([]) })).unwrap();

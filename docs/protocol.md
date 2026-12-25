@@ -105,8 +105,9 @@ service says it is stored. Up to 1000 hits wait in memory meanwhile. Past that, 
 how many. A restart of the sensor loses those that wait.
 
 **The heartbeat** says how the order is doing, in `order`: `version`, `owner`, `state` (`starting`, `watching`,
-`failing`, `ended` or `refused`), `why`, `restarts`, `refused` (the last order not taken: its `version` and `why`) and
-`waiting`. It is null on a sensor that cannot run one: questions there do not run in systemd units. A sensor sends a
+`failing`, `ended` or `refused`), `why`, `restarts`, `refused` (the last order not taken: its `version` and `why`),
+`waiting` and `series_s` (how far back, in seconds at least, a question can read what each series did: the
+`series-since` pack; absent on older sensors). It is null on a sensor that cannot run one: questions there do not run in systemd units. A sensor sends a
 heartbeat at once when any of this changes. So setting an order ends as a survey does, with each host accounted for: it
 runs the order, refused it, cannot run it, is up and said nothing, or is down.
 
