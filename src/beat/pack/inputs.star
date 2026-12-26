@@ -161,6 +161,8 @@ def walk(subject, start, cache, files):
         emit(subject, "not_followed_count", str(len(left)), "INPUTS_MAX", kind = "metric")
 
 def environment(subject, pid):
+    if stat("/proc/%s/environ" % pid) == None:
+        return                              # it ended since the processes were listed
     names = 0
     for v in environ(pid):
         if re_match(ENV_PLAIN, v.name):
