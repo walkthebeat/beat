@@ -134,6 +134,8 @@ def test_the_mcp_tools(service):
     call = lambda name, **args: asyncio.run(mcp._call(name, args))  # noqa: E731
     assert call("set_order", watchpoints=W, hosts=["a"], days=7)["hosts"][0]["state"] == "watching"
     assert service.set["expires"] == service.version + 7 * 86400
+    call("set_order", watchpoints=W, hosts=["a"], files=["/etc/app.conf"])
+    assert service.set["files"] == ["/etc/app.conf"]
     assert "end_order" in call("set_order", watchpoints=[], hosts=["a"])["error"]
     assert "no hosts" in call("set_order", watchpoints=W)["error"]
     assert call("orders", version=1)["order"] and call("orders")["orders"] == []
@@ -147,6 +149,7 @@ def test_the_mcp_tools(service):
 
 def test_the_guides_orders_are_orders():
     blocks = [json.loads(b) for b in re.findall(r"```json\n(.*?)```", order.guide(), re.S)]
-    assert len(blocks) == 2 and wire.canonical(order.body(blocks[1]))
-    names = {w["source"] for w in blocks[1]["watchpoints"]} | {blocks[0]["source"]}
+    whole = [b for b in blocks if "watchpoints" in b]
+    assert len(whole) == 2 and all(wire.canonical(order.body(b)) for b in whole)
+    names = {w["source"] for b in blocks for w in b.get("watchpoints", [b])}
     assert all(f"`{n}`" in order.guide() for n in names)

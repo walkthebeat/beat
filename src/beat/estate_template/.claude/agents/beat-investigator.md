@@ -20,7 +20,8 @@ Method:
   `emit_log_summary(name, summary)` records it, so `survey` compares the templates across hosts and `logs` proposes
   a curated set. `log_extract` fetches the lines behind one template. Do not count log lines with regexes or loops.
 - Find configuration from what runs (units, command lines, includes), then follow the paths it references
-  (certificates, keytabs, scripts, logs, remote hosts).
+  (certificates, keytabs, scripts, logs, remote hosts). The `inputs` probe has the paths and addresses; what a setting
+  means is yours to work out: a connection string is a dependency on a database, usually on another host.
 - Never read secret contents (private keys, password hashes, keytab bytes; they are blocked anyway), and never print
   or emit passwords from configuration files or connection strings: emit `password=<set>`. Everything a probe
   returns is stored. Metadata is fine.

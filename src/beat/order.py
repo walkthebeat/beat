@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import ask, estate, seal, wire
 
-BODY = {"logs", "settings", "watchpoints"}        # what a person or an agent writes
+BODY = {"files", "logs", "settings", "watchpoints"}        # what a person or an agent writes
 SIGNED = {"version", "owner", "expires", "order"}  # what setting it fills in: dropped from an order shown and edited
 LIFE_DAYS = 30                                    # the sensor's limit
 LEARN_S = 20 * 60                                 # the sensor's default settings.learn_s
@@ -34,7 +34,7 @@ def guide() -> str:
 def body(order: object) -> dict:
     """The part of an order its author writes; RuntimeError for what is not one. The limits are the sensor's to check."""
     if not isinstance(order, dict) or not isinstance(order.get("watchpoints"), list):
-        raise RuntimeError("not an order: a JSON object with `watchpoints` (a list), and optionally `settings` and `logs`")
+        raise RuntimeError("not an order: a JSON object with `watchpoints` (a list), and optionally `settings`, `logs` and `files`")
     if unknown := set(order) - BODY - SIGNED:
         raise RuntimeError(f"an order has no {', '.join(sorted(unknown))}: only {', '.join(sorted(BODY))}")
     return {k: v for k, v in order.items() if k in BODY}
@@ -161,7 +161,7 @@ def arguments(sub) -> None:
     os_.add_parser("guide", help="what a standing order is, how to pick watchpoints, and how to read hits")
     s = os_.add_parser("set", help="sign an order and set it on hosts, in place of the one each has; waits until every "
                        "host has said what it did with it. Exits 1 when an up host does not run it")
-    s.add_argument("file", help="a JSON file: {watchpoints, settings?, logs?} (- for stdin)")
+    s.add_argument("file", help="a JSON file: {watchpoints, settings?, logs?, files?} (- for stdin)")
     s.add_argument("--days", type=float, help="how long it stands (default: as long as it may, 30 days or until your "
                    "credential expires)")
     e = os_.add_parser("end", help="end the order hosts run")

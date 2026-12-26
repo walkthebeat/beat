@@ -6,6 +6,7 @@ use norm::{Hit, Order};
 const NOW: u64 = 1_800_000_000;
 const SOURCES: &[Source] = &[
     Source { name: "log", fields: &["unit", "level"], numeric: false },
+    Source { name: "file", fields: &["path", "change"], numeric: false },
     Source { name: "cpu", fields: &[], numeric: true },
 ];
 
@@ -52,6 +53,28 @@ fn an_order_stays_inside_the_bounds() {
     ] {
         let e = verdict(from, to).expect_err(to);
         assert!(e.contains(why), "{to}: {e}");
+    }
+}
+
+#[test]
+fn files_are_plain_paths_that_something_watches() {
+    let order = |files: &[&str], source: &str| -> Result<(), String> {
+        let wp = serde_json::json!({"id": "w", "source": source, "measure": "each", "trigger": {"always": true}});
+        let o = serde_json::json!({"version": 1, "owner": "ops", "expires": NOW + 60, "files": files, "watchpoints": [wp]});
+        check(&serde_json::from_value(o).unwrap(), SOURCES, &Bounds::SENSOR, NOW)
+    };
+    assert_eq!(order(&["/etc/app.conf", "/srv/app/current", "/tmpfiles/x"], "file"), Ok(()));
+    let long = format!("/{}", "x".repeat(256));
+    for (files, source, why) in [
+        (&[][..], "file", "needs `files`"),
+        (&["/etc/app.conf"], "log", "needs a watchpoint"),
+        (&["etc/app.conf"], "file", "plain"), (&["/etc/../root/x"], "file", "plain"), (&["/"], "file", "plain"),
+        (&["/etc//x"], "file", "plain"), (&["/etc/x/"], "file", "plain"), (&[&long], "file", "256"),
+        (&["/proc/1/environ"], "file", "kernel"), (&["/tmp/x"], "file", "of its own"), (&["/var/tmp/x"], "file", "of its own"),
+        (&["/etc/a", "/etc/a"], "file", "twice"), (&["/x"; 129], "file", "number of files"),
+    ] {
+        let e = order(files, source).expect_err(why);
+        assert!(e.contains(why), "{files:?}: {e}");
     }
 }
 

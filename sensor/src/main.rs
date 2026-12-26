@@ -65,6 +65,7 @@ mod runner;
 mod seal;
 mod wire;
 mod watch;
+mod watch_files;
 mod watch_unit;
 
 use std::collections::HashMap;

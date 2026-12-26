@@ -29,12 +29,34 @@ Outputs:
    a reference and a quick start, written for common hosts: expect some of it not to fit, and where it does not,
    fork it and adjust it, or discover more. It is never the end of discovery. Hosts that answer
    alike are one tier: discover the tier once, not each host.
-2. **Explore.** Delegate to the `beat-investigator` subagent, one per host or tier: the hosts, the applicable
+2. **Follow the inputs.** What a service does is decided by what it reads, so know every input of every workload. The
+   `inputs` probe walks from each unit to its command line, its configuration, the files that one names, and so on.
+   Its records (`process:<unit>/<program> input <path>`; SOURCE is what named it) are where you start, not the answer:
+   it finds text that looks like a path or an address and does not know what any setting means. You do. Go on from it:
+   - **What each setting means.** Read the configuration as someone who runs that product. A connection string, a
+     `StorageHost`, a `backend`, a broker list is a dependency: say what it is (a database, a queue, a licence server),
+     which host has it, and what this program uses it for. Then look at the other end: on that host, what listens on
+     that port, which unit it is, and is this program connected to it now? Record it as a relation
+     (`unit:slurmdbd.service -> host n7 unit:mariadb.service (database)`). If the other end has no sensor, say so.
+   - **Work that no unit names:** a scheduler's jobs, cron, timers, what a person started. They have inputs too: read the
+     job script or the crontab, and follow what it runs, loads and links to.
+   - **What the walk did not follow** (`not_followed`): look whether any of it matters.
+   - **A program with a unit file and no configuration:** where does it get its settings? If you know the product, look in
+     its usual place and at its built-in defaults. Pass what you find as the parameter `known`, or fork the probe.
+   - **Settings that name something without a path or a port:** a host name, a user, a service. They are inputs too.
+   - **A script or an in-house program:** read it for what it opens and calls. The `strings` tool shows the paths inside a
+     compiled one.
+   - **A path on a network mount** (`file:<path> mount`): the file is on another host. Say which.
+   - **Environment variables:** say how many there are, and name only those the product is known to read, that hold a
+     path or an address, or that differ between hosts that should be alike.
+   - **A file newer than the process that reads it** (`mtime` and `started`) may not be in force yet.
+3. **Explore.** Delegate to the `beat-investigator` subagent, one per host or tier: the hosts, the applicable
    annotations verbatim, what the
    existing probes already cover (so it does not redo it), and what to find out: what each workload is, how it
-   starts, its configuration, what it depends on (files, certificates, credentials, other hosts), what normal looks
+   starts, its configuration and what the settings mean, what it depends on (files, certificates, credentials, databases
+   and other services, on this host or another), what normal looks
    like in its logs, and risks. Ask it to return, with each finding, the probe code that established it.
-3. **Write the probes.** Rules, in order of importance:
+4. **Write the probes.** Rules, in order of importance:
    - **Find, do not hardcode.** Locate configuration from what runs: the unit's ExecStart, a `-c` flag in a
      command line, an `include`; fall back to the package default and say so in a comment.
    - **Check assumptions.** `one(osq(...), "expected one nginx master")`; `expect(s != None and s.readable, "no "
@@ -60,14 +82,18 @@ Outputs:
    - **Builtins only, no secrets.** The `run` tool's description lists them. Certificate and key metadata through
      `osq` (osquery `certificates`) and `secrets()`, never their contents; passwords in config files as
      `password=<set>`, never the value.
-4. **Run and check.** `@BEAT@ run <name> <hosts...>` for each probe, on every host it applies to (one survey; it
+5. **Run and check.** `@BEAT@ run <name> <hosts...>` for each probe, on every host it applies to (one survey; it
    prints the survey id), then `survey` or `analyze <id>` to see how the hosts compare. Exit 0, no failed assertions, and every observed
    statement you intend to make is supported by a record. Fix and re-run until it is. Read the records back from
    `hosts/<host>/facts/<name>.jsonl`. Before saving a probe, run its exact text with the `run` tool: the sensor
    checks names, types and structure before anything runs, and reports problems with file:line.
-5. **Write `model.md`**: one paragraph on what the host is for (inferred, say from what); workloads; listeners;
+6. **Write `model.md`**: one paragraph on what the host is for (inferred, say from what); workloads, each with its inputs
+   and what named them; listeners;
    relations (`A -> B (kind)`); expectations (what normal progress looks like); risks with dates. Tag every line
    observed (cite `probe:<name> <subject> <key>`) / stated (annotation) / inferred.
-6. **Write `questions.md`**: what no probe could determine, why, and what would answer it; one sentence each.
-7. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
+7. **Write `questions.md`**: what no probe could determine, why, and what would answer it; one sentence each.
+8. **Propose what to watch.** The inputs that matter belong in a standing order's `files` (`@BEAT@ order guide`,
+   "Watching what a program reads"): configuration, links to releases, programs, certificates and keys. Leave out logs,
+   state and what a package upgrade alone changes. Say what you left unwatched, and why. Set it only when the SRE agrees.
+9. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
    risks, open questions) and `git status`. Commit probes, model and questions only when the SRE agrees.
