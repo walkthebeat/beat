@@ -2,16 +2,20 @@
 CPU, and its inputs: the files, directories, addresses and environment variables it was given.
 
 The walk: from the unit file, its drop-ins and the command line, each path named there is an input. It is read, if it is
-text and not a secret, and each path named in it is an input too, for a few levels. SOURCE says what named it
+text and not a secret, and each path named in it is an input too, until nothing new is named. SOURCE says what named it
 (`/etc/slurm/slurm.conf:22`). Where nothing names a program's configuration, the usual place is tried (KNOWN), and
 SOURCE says `known`. More of these: the parameter `known`, {"program": ["/path", "/pattern/*.conf"]}.
 
-Records: `process:<unit>/<program>` with one `input` or `address` per value, and `env:<NAME>`; `file:<path>` with its kind,
+It finds what is written as a path or an address, and does not know what a setting means: that `StorageHost=n7` is a
+database on another host is for the reader of these records to find.
+
+Records: `process:<unit>/<program>` with one `input` or `address` per value, and `env:<NAME>`
+  (`not_followed`: an input past the limit, named and not read); `file:<path>` with its kind,
   time, where a link leads, and the network mount it is on (watch such a file on the host that serves it).
 Applies to: any systemd host with a beat sensor.
 Assumes: a service's processes sit in cgroup /system.slice/<unit>.
 Cannot see: a path built at run time or compiled into a program; a file read at the start that nothing names; services
-  in containers and of users; the value of an environment variable not known to be safe (a token stands for it).
+  in containers and of users; what a scheduler, cron or a person started; the value of an environment variable not known to be safe (a token stands for it).
 beat's default pack (written by Claude, 2026-12-26).
 """
 
@@ -29,8 +33,7 @@ KNOWN = {
     "slurmdbd": ["/etc/slurm/slurmdbd.conf"],
     "sshd": ["/etc/ssh/sshd_config"],
 }
-LEVELS = 4                  # how far from the unit the walk goes
-INPUTS_MAX = 100            # for one program; `inputs_cut` says when there were more
+INPUTS_MAX = 100            # for one program, against a runaway walk; the next ones are `not_followed`
 READ_MAX = 128 * 1024       # a configuration file is smaller
 UNIT_DIRS = ["/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system"]
 PROGRAMS = r"^/(usr/)?(s?bin|lib(64|exec)?)/"
@@ -129,17 +132,17 @@ def argument_paths(p):
                 out.append((f, "command line, in " + p["cwd"]))
     return out
 
-# from what is named at the start, level by level: each path once, with the first thing that named it
+# from what is named at the start, nearest first, until nothing new is named: each path once, with what named it first
 def walk(subject, start, cache, files):
-    seen, addresses, level, cut = {}, {}, start, False
-    for depth in range(LEVELS):
+    seen, addresses, level, left = {}, {}, start, {}
+    for _ in range(INPUTS_MAX + 1):         # each round reads a new file or is the last
         below = []
         for path, source in level:
-            if path in seen or not is_input(path, stat(path)):
+            if path in seen or path in left or not is_input(path, stat(path)):
                 continue
             if len(seen) >= INPUTS_MAX:
-                cut = True
-                break
+                left[path] = source
+                continue
             seen[path] = 1
             files[path] = 1
             emit(subject, "input", path, source, kind = "semantic")
@@ -150,8 +153,12 @@ def walk(subject, start, cache, files):
                     addresses[value] = 1
                     emit(subject, "address", value, src, kind = "semantic")
         level = below
-    if cut:
-        emit(subject, "inputs_cut", "yes", "INPUTS_MAX", kind = "semantic")
+        if not level:
+            break
+    for path, source in list(left.items())[:INPUTS_MAX]:
+        emit(subject, "not_followed", path, source, kind = "semantic")
+    if left:
+        emit(subject, "not_followed_count", str(len(left)), "INPUTS_MAX", kind = "metric")
 
 def environment(subject, pid):
     names = 0

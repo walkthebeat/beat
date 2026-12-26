@@ -31,7 +31,16 @@ Outputs:
    alike are one tier: discover the tier once, not each host.
 2. **Follow the inputs.** What a service does is decided by what it reads, so know every input of every workload. The
    `inputs` probe walks from each unit to its command line, its configuration, the files that one names, and so on.
-   Read its records (`process:<unit>/<program> input <path>`; SOURCE is what named it), and go on where it stopped:
+   Its records (`process:<unit>/<program> input <path>`; SOURCE is what named it) are where you start, not the answer:
+   it finds text that looks like a path or an address and does not know what any setting means. You do. Go on from it:
+   - **What each setting means.** Read the configuration as someone who runs that product. A connection string, a
+     `StorageHost`, a `backend`, a broker list is a dependency: say what it is (a database, a queue, a licence server),
+     which host has it, and what this program uses it for. Then look at the other end: on that host, what listens on
+     that port, which unit it is, and is this program connected to it now? Record it as a relation
+     (`unit:slurmdbd.service -> host n7 unit:mariadb.service (database)`). If the other end has no sensor, say so.
+   - **Work that no unit names:** a scheduler's jobs, cron, timers, what a person started. They have inputs too: read the
+     job script or the crontab, and follow what it runs, loads and links to.
+   - **What the walk did not follow** (`not_followed`): look whether any of it matters.
    - **A program with a unit file and no configuration:** where does it get its settings? If you know the product, look in
      its usual place and at its built-in defaults. Pass what you find as the parameter `known`, or fork the probe.
    - **Settings that name something without a path or a port:** a host name, a user, a service. They are inputs too.
@@ -44,7 +53,8 @@ Outputs:
 3. **Explore.** Delegate to the `beat-investigator` subagent, one per host or tier: the hosts, the applicable
    annotations verbatim, what the
    existing probes already cover (so it does not redo it), and what to find out: what each workload is, how it
-   starts, its configuration, what it depends on (files, certificates, credentials, other hosts), what normal looks
+   starts, its configuration and what the settings mean, what it depends on (files, certificates, credentials, databases
+   and other services, on this host or another), what normal looks
    like in its logs, and risks. Ask it to return, with each finding, the probe code that established it.
 4. **Write the probes.** Rules, in order of importance:
    - **Find, do not hardcode.** Locate configuration from what runs: the unit's ExecStart, a `-c` flag in a
