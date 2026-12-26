@@ -2,6 +2,7 @@
 //! watchpoint can do"). The bounds are the sensor's: an order cannot raise them, only ask for less.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::order::{Hit, Measure, ModelSpec, Order};
 
@@ -16,9 +17,10 @@ pub struct Source {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
-    /// Watchpoints in an order, and log files it follows.
+    /// Watchpoints in an order, log files it follows, and files it watches for changes.
     pub watchpoints: usize,
     pub logs: usize,
+    pub files: usize,
     /// Keys one watchpoint may hold, and all of them together: what memory grows with.
     pub keys: usize,
     pub keys_total: usize,
@@ -41,6 +43,7 @@ impl Bounds {
     pub const SENSOR: Bounds = Bounds {
         watchpoints: 32,
         logs: 8,
+        files: 128,
         keys: 1000,
         keys_total: 10_000,
         key_fields: 4,
@@ -70,6 +73,13 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
     within("max_keys", s.max_keys as u64, 1, b.keys as u64)?;
     within("the number of watchpoints", order.watchpoints.len() as u64, 1, b.watchpoints as u64)?;
     within("the number of log files", order.logs.len() as u64, 0, b.logs as u64)?;
+    within("the number of files", order.files.len() as u64, 0, b.files as u64)?;
+    check_files(&order.files)?;
+    let watched = order.watchpoints.iter().any(|w| w.source == "file");
+    if watched == order.files.is_empty() {
+        return Err(if watched { "a watchpoint on `file` needs `files`: the paths to watch" }
+                   else { "`files` needs a watchpoint on `file`: nothing would be said about them" }.into());
+    }
     within("max_keys for all watchpoints together", (s.max_keys * order.watchpoints.len()) as u64, 1, b.keys_total as u64)?;
     let mut ids = HashSet::new();
     for wp in &order.watchpoints {
@@ -117,6 +127,30 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
                 return bad("its season must be a whole number of slots".into());
             }
             within("the number of season slots", season.period_s / season.slot_s, 2, b.slots)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether each path is one the sensor can look at and name in a hit.
+fn check_files(files: &[String]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for f in files {
+        let bad = |why: &str| Err(format!("file {f:?}: {why}"));
+        if !f.starts_with('/') || f.len() < 2 || f[1..].split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return bad("not a plain absolute path");
+        }
+        if f.len() > 256 {
+            return bad("longer than 256 bytes");
+        }
+        if ["/proc", "/sys", "/dev"].iter().any(|d| Path::new(f).starts_with(d)) {
+            return bad("the kernel's, not a file that changes");
+        }
+        if ["/tmp", "/var/tmp"].iter().any(|d| Path::new(f).starts_with(d)) {
+            return bad("the sensor has a /tmp and a /var/tmp of its own, and does not see the host's");
+        }
+        if !seen.insert(f) {
+            return bad("named twice");
         }
     }
     Ok(())

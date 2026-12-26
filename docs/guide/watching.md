@@ -45,14 +45,45 @@ Start with five to ten watchpoints. Each should have a sentence that says what y
 | `unit-exit` | a service's main process ended | `unit`, `result` | crashes, restarts, stops |
 | `oom` | the kernel killed a process for memory | `process` | memory that ran out |
 | `log` | a line in the journal, or in a file named in `logs` | `unit` (for a file, its path), `level`, `template` (the line with numbers and quoted text taken out) | errors, new kinds of message, a service gone quiet |
+| `file` | a file or directory named in `files` changed | `path`, `change` | a configuration edited, a release switched, a certificate renewed |
 | `cpu`, `memory` | the host's busy or used share, in percent, each interval | none | load, a host running out |
 | `unit-memory` | a service's memory in MiB, each interval | `unit` | leaks |
 | `io` | a disk's traffic in MiB a second, each interval | `device` | a busy or silent disk |
 
 Levels are `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` and `debug`.
 
-**Not watched:** writes to files, network connections, disk space, latency, and anything inside an application that it
+**Not watched:** files the order does not name, what a change to a file was and who made it, network connections, disk space, latency, and anything inside an application that it
 does not log. Cover those with a question.
+
+## Watching what a program reads
+
+Most faults follow a change, and the change is often to something a program reads: its configuration, a file that one
+includes, a link to the current release, a certificate. The `inputs` probe finds these for each service, starting from its
+unit file, and says which line named each. Name the ones that matter in `files`:
+
+```json
+{"files": ["/etc/slurm/slurm.conf", "/srv/app/current", "/etc/nginx/conf.d"],
+ "watchpoints": [{"id": "inputs", "source": "file", "key": ["path", "change"], "measure": "each",
+                  "trigger": {"always": true}}]}
+```
+
+| `change` | means |
+| --- | --- |
+| `written` | it was written, or another file took its place. The content may still be the same |
+| `relinked` | a link on the way to it now leads elsewhere |
+| `created`, `removed` | it was not there, or it is gone. A file that should appear can be named before it does |
+| `entries` | in a directory, something was added, removed or renamed. A write to a file already in it is not seen: name the file |
+| `access` | its owner or its permissions changed |
+| `unseen`, `seen` | the sensor cannot look at it, and later can again. While `unseen`, it is not being watched |
+
+- **The file is never opened,** so a key or a password file can be named too.
+- It is looked at every 10 seconds. A change undone sooner may be missed, and so is one made while the sensor was down.
+- **Name a file on a network mount on the host that serves it.** Clients see a change late, and often may not look into
+  other people's directories.
+- **Not files that change all the time,** such as logs, databases and spools. `/tmp`, `/proc`, `/sys` and `/dev` are refused.
+- A sensor from before this source refuses the order, and says that `files` is an unknown field. Upgrade it.
+- After a hit, ask three things. What does it say now? Who was logged in? Did the program start before the change? If it
+  did, it may still be running the old content.
 
 ## The parts of a watchpoint
 
@@ -81,7 +112,7 @@ does not log. Cover those with a question.
 
 `settings` are for the whole order: `interval_s` (60), `learn_s` (1200), `max_keys` (1000 a watchpoint; the total over
 all watchpoints is at most 10000). Say `max_keys` when there are more than ten watchpoints. `logs` names up to 8 log
-files to follow.
+files to follow, and `files` up to 128 files and directories to watch for changes.
 
 ## A first order
 

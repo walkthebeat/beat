@@ -1,6 +1,6 @@
 //! The watcher: runs standing orders on the host's own sources with norm's engine and writes the hits.
 //!
-//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--observations FILE] [--series DIR]
+//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--files PIPE] [--observations FILE] [--series DIR]
 //!
 //! `beat-sensor watch` starts it in its sandbox (watch_unit.rs); it is not for running by hand. Hits go to stdout, one
 //! JSON line each (norm's `Hit`). With `--exec`, execsnoop's lines come in on stdin, from a unit of its own. With
@@ -17,6 +17,7 @@
 //!   unit-exit    systemd's word on a unit's main process: unit, result
 //!   exec         a program started (execsnoop): program, user (the login user, kept through sudo), unit (`user`
 //!                for a user's own slice); never its arguments, which may hold secrets
+//!   file         a file the order names changed (watch_files.rs, outside this sandbox): path, change; never its content
 //!   cpu, memory  each interval, the host's busy and used share, in percent
 //!   unit-memory  each interval, each system service's memory, in MiB: unit
 //!   io           each interval, each disk's reads and writes, in MiB a second: device
@@ -50,6 +51,7 @@ pub const SOURCES: &[Source] = &[
     Source { name: "login", fields: &["user", "method", "from"], numeric: false },
     Source { name: "unit-exit", fields: &["unit", "result"], numeric: false },
     Source { name: "exec", fields: &["program", "user", "unit"], numeric: false },
+    Source { name: "file", fields: &["path", "change"], numeric: false },
     Source { name: "cpu", fields: &[], numeric: true },
     Source { name: "memory", fields: &[], numeric: true },
     Source { name: "unit-memory", fields: &["unit"], numeric: true },
@@ -80,7 +82,7 @@ pub fn read_order(path: &Path) -> anyhow::Result<Order> {
 
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let (mut order_path, mut journalctl, mut tail, mut keep, mut exec) = (None, None, None, None::<PathBuf>, false);
-    let mut series_dir = None::<PathBuf>;
+    let (mut series_dir, mut files) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().map(PathBuf::from).with_context(|| format!("{a} needs a value"));
@@ -90,6 +92,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             "--tail" => tail = Some(val()?),
             "--observations" => keep = Some(val()?),
             "--series" => series_dir = Some(val()?),
+            "--files" => files = Some(val()?),
             "--exec" => exec = true,
             _ => anyhow::bail!("watch-run: unknown argument {a}: `beat-sensor watch` starts it"),
         }
@@ -125,6 +128,12 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         // Not tokio's stdin: its blocked read would keep the process from ending with its order.
         let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
         tokio::spawn(lines(pipe, "execsnoop".into(), tx.clone(), end.clone(), exec_line));
+    }
+
+    if let Some(p) = files {
+        // `beat-sensor watch` has it open for writing already, so its end is the end of the looking.
+        let pipe = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&p).with_context(|| p.display().to_string())?;
+        tokio::spawn(lines(pipe, "file".into(), tx.clone(), end.clone(), file_line));
     }
 
     let mut keep = match keep {
@@ -405,6 +414,13 @@ fn exec_line(line: &str, t: u64) -> Vec<Observation> {
     let own = in_ours(&cgroup);
     vec![Observation { own, ..obs(t, "exec", &[("program", program), ("user", user.clone()), ("unit", unit), ("who", user),
                           ("pid", pid.to_string()), ("ppid", ppid.to_string())]) }]
+}
+
+/// One change of a watched file, as watch_files.rs writes it.
+fn file_line(line: &str, t: u64) -> Vec<Observation> {
+    let Ok(e) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let field = |k: &str| e[k].as_str().unwrap_or("-").to_string();
+    vec![obs(t, "file", &[("path", field("path")), ("change", field("change"))])]
 }
 
 /// Whether a process is in one of the sensor's units, from /proc/PID/cgroup.

@@ -74,7 +74,7 @@ the guide and the deny list are not retried: the next heartbeat (every 10 s) sen
 A **standing order** is a list of watchpoints that stays on a host (`docs/security.md`, "What a watchpoint can do").
 What one sends when its condition comes true is a **hit**. A host holds one order.
 
-**The order** is JSON: `{version, owner, expires, logs, settings, watchpoints}` (`norm/src/order.rs`). It is signed as
+**The order** is JSON: `{version, owner, expires, logs, files, settings, watchpoints}` (`norm/src/order.rs`). It is signed as
 a question is, kind `order`: by a member, and by the collector over the same bytes. `Beat-Targets` names its hosts, and
 `Beat-Key` is the public key its hits are sealed to, which is the collector's.
 

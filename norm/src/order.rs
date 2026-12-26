@@ -25,6 +25,9 @@ pub struct Order {
     /// Log files to follow, beside the journal: absolute paths. Their lines are observations of the source `log`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
+    /// Files and directories to watch for changes: absolute paths. Each change is an observation of the source `file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     #[serde(default)]
     pub settings: OrderSettings,
     pub watchpoints: Vec<Watchpoint>,

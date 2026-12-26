@@ -234,6 +234,8 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                           "description": "The hosts, by name." + (f" Live now: {', '.join(hosts)}." if hosts else "")},
                 "settings": {"type": "object", "description": "interval_s, learn_s, max_keys."},
                 "logs": {"type": "array", "items": {"type": "string"}, "description": "Log files to follow."},
+                "files": {"type": "array", "items": {"type": "string"},
+                          "description": "Files and directories to watch for changes, for a watchpoint on `file`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},
             }}),
         types.Tool(name="end_order", description="End the standing order these hosts run: nothing is watched there "
