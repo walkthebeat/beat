@@ -35,6 +35,7 @@ KNOWN = {
 }
 INPUTS_MAX = 100            # for one program, against a runaway walk; the next ones are `not_followed`
 READ_MAX = 128 * 1024       # a configuration file is smaller
+LEFTOVER = r"(/README|~|\.(bak|old|orig|save|swp|disabled|dpkg-\w+|rpm\w+|ucf-\w+))$"     # in an included directory, no program reads it
 UNIT_DIRS = ["/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system"]
 PROGRAMS = r"^/(usr/)?(s?bin|lib(64|exec)?)/"
 KERNEL = r"^/(dev|proc|sys)(/|$)"
@@ -42,7 +43,7 @@ OUTPUT = r"^/var/(log|spool)/|\.(log|pid|sock|socket)$"      # an input to name,
 PATH = r"""(?:^|[\s=:,;"'(\[{|>@-])(/[A-Za-z0-9_.@+~/-]*[A-Za-z0-9_])"""
 URL = r"[A-Za-z][A-Za-z0-9+.]*://(?:[^/\s@]*@)?([A-Za-z0-9.-]+(?::[0-9]+)?)?[^\s\"']*"
 ADDRESS = r"(?:^|[\s=,\"'(])((?:[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]{2,5})(?:$|[\s,;\"')/])"
-INCLUDE = r"(?i)^\s*[$@]?include(?:_?dir|_if_exists|config)?[\s=]+[\"']?([^\"';\s]+)"
+INCLUDE = r"(?i)^\s*[$@!]?(?:include(?:_?dir|_if_exists|config)?|confdir|sourcedir)[\s=]+[\"']?([^\"';\s]+)"
 # systemd's own, and what every login has: no input of the program
 ENV_PLAIN = r"^(INVOCATION_ID|JOURNAL_STREAM|NOTIFY_SOCKET|SYSTEMD_.*|MEMORY_PRESSURE_.*|LISTEN_.*|WATCHDOG_.*|MAINPID|PIDFILE|LANG|LC_.*|PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|TERM|TZ|_|XDG_.*|(RUNTIME|STATE|CACHE|LOGS|CONFIGURATION|CREDENTIALS)_DIRECTORY)$"
 NETWORK_FS = "('nfs', 'nfs4', 'cifs', 'smb3', 'ceph', 'glusterfs', 'lustre', 'fuse.sshfs')"
@@ -53,13 +54,18 @@ PROCESSES = """select p.pid, p.parent, p.name, p.path, p.cmdline, p.cwd, p.cgrou
                where p.cgroup_path like '/system.slice/%.service%' and p.cgroup_path not like '/system.slice/beat-%'
                order by p.start_time, p.pid"""
 
-# the paths a line names; globs of an include as the files they match
+# the paths a line names; an include's glob as the files it matches, its directory as the files in it
 def paths_in(line, here):
     out = re_find_all(PATH, re_sub(URL, " ", line))
     inc = re_match(INCLUDE, line)
     if inc:
         pattern = inc[1] if inc[1].startswith("/") else path_join(path_dirname(here), inc[1])
-        out += glob(pattern)
+        st = stat(pattern)
+        if st != None and st.kind == "dir":             # include_dir 'conf.d'
+            pattern = pattern.rstrip("/")
+            out += [pattern] + [f for f in glob(pattern + "/*") if not re_match(r".*" + LEFTOVER, f)]
+        else:
+            out += glob(pattern)
         if "*" in pattern and "*" not in path_dirname(pattern):
             out.append(path_dirname(pattern))           # a file added there is an input too
     return out
