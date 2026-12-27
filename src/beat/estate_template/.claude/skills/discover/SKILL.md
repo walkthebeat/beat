@@ -40,6 +40,9 @@ Outputs:
      (`unit:slurmdbd.service -> host n7 unit:mariadb.service (database)`). If the other end has no sensor, say so.
    - **Work that no unit names:** a scheduler's jobs, cron, timers, what a person started. They have inputs too: read the
      job script or the crontab, and follow what it runs, loads and links to.
+   - **Record what you find as the walk does,** in the probes you write: `emit(subject, "input", path, source)`, with what
+     named it as the source (`/usr/local/sbin/hpc-submit:41`) and what reads it as the subject. An input that is only in
+     the model has no chain for the SRE to check, and the next run does not find it.
    - **What the walk did not follow** (`not_followed`): look whether any of it matters.
    - **A program with a unit file and no configuration:** where does it get its settings? If you know the product, look in
      its usual place and at its built-in defaults. Pass what you find as the parameter `known`, or fork the probe.
