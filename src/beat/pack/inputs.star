@@ -99,6 +99,8 @@ def named_by(path, cache):
     for n, line in enumerate(text.splitlines()):
         if re_match(r"^\s*(#|;|//|Documentation=)", line):
             continue
+        if re_match(r"^Exec(Reload|Stop|StopPost)=", line):     # how it is signalled, not what it reads
+            continue
         source = "%s:%d" % (path, n + 1)
         for p in paths_in(line, path):
             if not (script and re_match(PROGRAMS, p)):      # a script's commands are not its inputs
