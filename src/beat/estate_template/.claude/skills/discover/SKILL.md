@@ -44,11 +44,13 @@ Outputs:
    - **A program with a unit file and no configuration:** where does it get its settings? If you know the product, look in
      its usual place and at its built-in defaults. Pass what you find as the parameter `known`, or fork the probe.
    - **Settings that name something without a path or a port:** a host name, a user, a service. They are inputs too.
-   - **A script or an in-house program:** read it for what it opens and calls. The `strings` tool shows the paths inside a
-     compiled one.
+   - **A script or an in-house program:** read it for what it opens and calls. For a compiled one, its text:
+     `pipe(["cat", path], ["strings", "-n", "6"])`.
    - **A path on a network mount** (`file:<path> mount`): the file is on another host. Say which.
    - **Environment variables:** say how many there are, and name only those the product is known to read, that hold a
      path or an address, or that differ between hosts that should be alike.
+   - **Mounts, as the host has them:** `read("/proc/1/mounts")`. osquery's `mounts` and `/proc/self/mounts` show the
+     probe's own sandbox, where everything is read-only.
    - **A file newer than the process that reads it** (`mtime` and `started`) may not be in force yet.
 3. **Explore.** Delegate to the `beat-investigator` subagent, one per host or tier: the hosts, the applicable
    annotations verbatim, what the
@@ -93,7 +95,9 @@ Outputs:
    observed (cite `probe:<name> <subject> <key>`) / stated (annotation) / inferred.
 7. **Write `questions.md`**: what no probe could determine, why, and what would answer it; one sentence each.
 8. **Propose what to watch.** The inputs that matter belong in a standing order's `files` (`@BEAT@ order guide`,
-   "Watching what a program reads"): configuration, links to releases, programs, certificates and keys. Leave out logs,
-   state and what a package upgrade alone changes. Say what you left unwatched, and why. Set it only when the SRE agrees.
+   "Watching what a program reads"): configuration, links to releases, programs, certificates and keys. Go through every
+   input in the models, those of jobs, cron and people too: each is either watched, on the host that has the file, or
+   left out with a reason. Leave out logs, state and what a package upgrade alone changes. Set it only when the SRE
+   agrees.
 9. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
    risks, open questions) and `git status`. Commit probes, model and questions only when the SRE agrees.

@@ -99,6 +99,8 @@ def named_by(path, cache):
     for n, line in enumerate(text.splitlines()):
         if re_match(r"^\s*(#|;|//|Documentation=)", line):
             continue
+        if re_match(r"^Exec(Reload|Stop|StopPost)=", line):     # how it is signalled, not what it reads
+            continue
         source = "%s:%d" % (path, n + 1)
         for p in paths_in(line, path):
             if not (script and re_match(PROGRAMS, p)):      # a script's commands are not its inputs
@@ -161,6 +163,8 @@ def walk(subject, start, cache, files):
         emit(subject, "not_followed_count", str(len(left)), "INPUTS_MAX", kind = "metric")
 
 def environment(subject, pid):
+    if stat("/proc/%s/environ" % pid) == None:
+        return                              # it ended since the processes were listed
     names = 0
     for v in environ(pid):
         if re_match(ENV_PLAIN, v.name):
