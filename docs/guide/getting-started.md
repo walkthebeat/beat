@@ -210,8 +210,9 @@ claude
 - `.mcp.json`: Claude starts `beat-mcp` here, which talks to the service you signed in to in step 3.
 - `.claude/settings.json`: Claude may use the beat server and the read-only `beat` commands without asking each
   time; deleting surveys stays denied.
-- `CLAUDE.md` and two skills, `discover` (map what runs on hosts) and `investigate` (chase a problem across them):
-  how to work with beat, and where the findings go (`hosts/`, `probes/`).
+- `CLAUDE.md` and the skills: `discover` (map what runs on hosts), `investigate` (chase a problem across them), `page`
+  (write what was discovered for the people who operate them) and `report`. They say how to work with beat, and where
+  the findings go (`hosts/`, `probes/`, `incidents/`, `page.md`).
 
 These files name the commands `beat` and `beat-mcp`, so the estate works from any machine where they are on PATH.
 An estate made by beat 0.2.0 or earlier names them by this machine's full path instead, so on another machine the MCP

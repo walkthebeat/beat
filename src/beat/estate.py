@@ -3,6 +3,7 @@
   hosts/<host>/facts/       observed: written only by `beat run <probe> <hosts>` (a survey's answers)
   hosts/<host>/model.md     interpreted: written by the agent during discovery, approved by a person
   hosts/<host>/questions.md what the agent could not tell; a person answers with annotations
+  page.md                   what was discovered, for the operators: written by the agent (the page skill), approved by a person
   annotations/*.md          stated by people (through the agent or by hand), each with the hosts it applies to
   probes/*.star             collection code: written by the agent during discovery, approved by a person
 
@@ -14,7 +15,7 @@ An estate holds one org's facts, so it is pinned to it: beat.json, committed, na
 refuses anything else from inside it; docs/hosted.md H21). `beat init` writes it when the org is known, and an estate
 without one gets it at the first question asked from inside it, while the machine's one login says which.
 
-`beat init <dir>` creates it from estate_template/ (CLAUDE.md, .mcp.json, the discover skill, the investigator
+`beat init <dir>` creates it from estate_template/ (CLAUDE.md, .mcp.json, its skills, the investigator
 subagent). `beat run <probe> <hosts>` asks the probe of the hosts in one survey and commits each host's records only
 if they changed, so `git log -p hosts/<host>/facts/` is the host's drift history: no timestamps or other per-run
 values in them, so an unchanged host gives no diff.

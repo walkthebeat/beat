@@ -36,6 +36,7 @@ without `logs` and `query` you cannot ask what beat already recorded, and you en
 | What has been recorded so far, across hosts, probes and time | `query`: read-only SQL over `changes` (an event log), `series` (time series), `log_minutes` (log lines per minute), `log_values` (per value: 503s per minute), `facts` (every record as a fact, comparable across questions and instances) and `observations` (every record); every survey and run is kept |
 | Keep an eye on this, tell me if it comes back | a standing order: `set_order` (its description is the guide to picking watchpoints). Keep the order in `orders/<name>.json`, with the sentence that says why beside each watchpoint in `orders/<name>.md` |
 | What happened overnight, or since the deploy? | `hits`, where hosts are watched (`orders` says which), then `survey` and `run` for what they point at |
+| What did beat discover here? Show it to the team | `page.md`; the `page` skill writes and updates it |
 | "Remember that ..." | an annotation (below) |
 | What would a reboot or restart change? | the checklist at the end |
 
@@ -54,6 +55,7 @@ it drafts a report for walkthebeat, and the SRE decides what is sent.
 | `hosts/<host>/facts/<probe>.jsonl` | **observed** | only `@BEAT@ run <probe> <hosts...>`: one record per line. Never by hand. |
 | `hosts/<host>/model.md` | **interpreted** | you, during discovery; the SRE approves by committing |
 | `hosts/<host>/questions.md` | open questions | you; the SRE answers them, usually by stating an annotation |
+| `page.md` | **interpreted** | you, with the `page` skill: what was discovered on the estate and what happened since, for its operators; the SRE approves by committing |
 | `annotations/*.md` | **stated by people** | you, from what the SRE tells you, or the SRE by hand |
 | `incidents/<date>-<slug>.md` | **interpreted** (an investigation's result) | you, during the `investigate` skill; the SRE approves by committing |
 

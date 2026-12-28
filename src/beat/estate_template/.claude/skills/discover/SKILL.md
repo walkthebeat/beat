@@ -16,6 +16,7 @@ Outputs:
 - `hosts/<host>/facts/<name>.jsonl`: written only by `@BEAT@ run <name> <hosts...>` (never by hand).
 - `hosts/<host>/model.md`: what it all means, every observed statement citing probe records.
 - `hosts/<host>/questions.md`: what could not be determined.
+- `page.md`: what was discovered on the whole estate, for the people who operate it (the `page` skill).
 
 ## Steps
 
@@ -99,5 +100,7 @@ Outputs:
    input in the models, those of jobs, cron and people too: each is either watched, on the host that has the file, or
    left out with a reason. Leave out logs, state and what a package upgrade alone changes. Set it only when the SRE
    agrees.
-9. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
-   risks, open questions) and `git status`. Commit probes, model and questions only when the SRE agrees.
+9. **Write the page.** Use the `page` skill: it makes `page.md`, or updates it with what this discovery found. Do it now, while
+   you have the discovery in mind.
+10. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
+   risks, open questions) and `git status`. Commit probes, model, questions and page only when the SRE agrees.
