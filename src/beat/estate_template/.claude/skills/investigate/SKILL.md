@@ -70,7 +70,10 @@ You are not done when you can name a busy process. You are done only when all of
    `trace()` output — cite them); alternatives ruled out; and what would catch it next time (a probe or a beat
    check). Tag every line observed / stated / inferred. It belongs with the estate — committed and queryable later
    ("has this happened on these hosts before?").
-8. **Show and ask.** Lead with the cause and its evidence, then the RCA and `git status`. Commit only when the SRE
+8. **Update the page.** Use the `page` skill to put into `page.md` what is known now and was not: the cause, a line that turned
+   out wrong, a file that is now watched. If the incident showed something that should have been watched, propose it to the
+   SRE for the standing order.
+9. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
    agrees. End with what your checks did **not** cover: "nothing else" is a claim about the checks you ran.
 
 ## When the cause is off-host

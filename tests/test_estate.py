@@ -21,6 +21,13 @@ def test_init(repo):
     assert "@BEAT@" not in (repo / "CLAUDE.md").read_text()
     mcp = json.loads((repo / ".mcp.json").read_text())
     assert mcp["mcpServers"]["beat"]["command"].endswith("beat-mcp")
+    for f in (repo / ".claude").rglob("*.*"):
+        assert "@BEAT@" not in f.read_text(), f
+    # Discovery and investigation both end by updating the page.
+    skills = repo / ".claude" / "skills"
+    assert (skills / "page" / "SKILL.md").read_text().startswith("---\nname: page\n")
+    for s in ("discover", "investigate"):
+        assert "`page` skill" in (skills / s / "SKILL.md").read_text()
     (repo / "hosts" / "web-1").mkdir()
     import os
     os.chdir(repo / "hosts" / "web-1")
