@@ -63,8 +63,11 @@ key or a token.
 ## Before you show it
 
 - Every `# ` line is still true, by the newest record there is. If there is none, the first line is `# All green`.
-- Every file and every log that `orders/` watches has a line, under each host that it is watched on. Go through them one by one.
-- Every entry under **Happened** names a path or a unit that has a line under that host.
+- `@BEAT@ page check` finds nothing missing. It looks for each watched file and log, and for each entry under **Happened**, among
+  the lines, and sends the page nowhere. When the orders are proposed and not set yet, go through `orders/` yourself.
 - Every sentence is supported. Read again the ones with a number, a time or a cause.
 
-Show the SRE what changed (`git diff page.md`). Commit it when they agree, with the rest of the work.
+Show the SRE what changed (`git diff page.md`). Commit it when they agree, with the rest of the work. Then run
+`@BEAT@ page push`: it stores the page at the beat service, where the members of the org read it with what the watchpoints
+report added to it. It sends file paths, addresses and what was found, so the SRE is asked each time. If they say no, the page
+stays here.

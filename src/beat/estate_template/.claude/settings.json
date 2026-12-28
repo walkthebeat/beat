@@ -12,6 +12,7 @@
       "Bash(@BEAT@ order guide:*)",
       "Bash(@BEAT@ order list:*)",
       "Bash(@BEAT@ order show:*)",
+      "Bash(@BEAT@ page check:*)",
       "Bash(@BEAT@ report draft:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
@@ -20,7 +21,8 @@
     ],
     "ask": [
       "mcp__beat__set_order",
-      "mcp__beat__end_order"
+      "mcp__beat__end_order",
+      "Bash(@BEAT@ page push:*)"
     ],
     "deny": [
       "Bash(@BEAT@ survey delete:*)",

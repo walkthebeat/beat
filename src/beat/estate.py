@@ -125,9 +125,7 @@ def init(target: Path) -> None:
     if org:
         from . import wire
         (target / PIN).write_text(json.dumps({"service": wire.api_url(), "org": org}, indent=1) + "\n")
-    for f in (target / "CLAUDE.md", target / ".claude" / "skills" / "discover" / "SKILL.md",
-              target / ".claude" / "skills" / "report" / "SKILL.md",
-              target / ".claude" / "settings.json"):
+    for f in (target / "CLAUDE.md", target / ".claude" / "settings.json", *(target / ".claude" / "skills").rglob("*.md")):
         f.write_text(f.read_text().replace("@BEAT@", beat))
     _git(target, "init", "-q")
     _git(target, "add", "-A")
