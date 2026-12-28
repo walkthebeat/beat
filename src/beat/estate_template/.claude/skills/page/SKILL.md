@@ -15,7 +15,7 @@ happened since. Write plain text in the form below, and no HTML.
 The reader runs these machines and knows the products. Tell them what is specific here: the actual files, values, hosts
 and dates. Do not explain what a program is for in general.
 
-    # The most useful thing that was discovered, in at most 15 words
+    # orders-api on api-2 refuses connections
 
     ## Found
     - api-1, api-2
@@ -27,6 +27,13 @@ and dates. Do not explain what a program is for in general.
     ## Happened
     - 2026-03-02 14:10 api-2 /etc/orders-api/orders-api.ini
       Changed on api-2 alone. What it was before is not known.
+
+**The first line: what is wrong now.** People open this page many times a day, and this is what they look at first.
+- One `# ` line for each problem that is there now, the worst first. At most 8 words: what fails, and where. The cause and the
+  history go below, not here.
+- Nothing is wrong: `# All green`, and not a word more.
+- A problem that is fixed is not wrong now. When a record shows that it works again, take its line away; **Happened** keeps it.
+- What is not known, not watched or could fail one day is not wrong now either. Say it under its line in **Found**.
 
 **Found**
 - First level: hosts. Hosts that run the same things with the same inputs are one line, with every name written out.
@@ -55,6 +62,7 @@ key or a token.
 
 ## Before you show it
 
+- Every `# ` line is still true, by the newest record there is. If there is none, the first line is `# All green`.
 - Every file and every log that `orders/` watches has a line, under each host that it is watched on. Go through them one by one.
 - Every entry under **Happened** names a path or a unit that has a line under that host.
 - Every sentence is supported. Read again the ones with a number, a time or a cause.
