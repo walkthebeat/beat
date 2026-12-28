@@ -94,3 +94,4 @@ def test_the_agent_may_check_and_must_ask_to_push(tmp_path):
     estate.init(tmp_path / "e")
     may = json.loads((tmp_path / "e" / ".claude" / "settings.json").read_text())["permissions"]
     assert any(p.endswith("page check:*)") for p in may["allow"]) and any(p.endswith("page push:*)") for p in may["ask"])
+    assert any(p.endswith("resolve:*)") for p in may["ask"]), "an agent has its person's login: closing is asked"

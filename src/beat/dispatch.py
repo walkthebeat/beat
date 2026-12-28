@@ -1,8 +1,9 @@
-"""The dispatcher from the client: the service reads the hits of standing orders every few minutes, asks a model
-whether something must be fixed and how soon, and calls the org's webhook once per episode (what one escalation is
-about, until a person resolves it). `beat dispatch`, `beat episodes`, `beat episode`, `beat resolve` and `beat notes`
-call this. A resolution is kept as a note on what the episode was about, and the dispatcher reads it the next time the
-same things come up; a note is never wider than its episode (what holds more widely belongs in the brief)."""
+"""The dispatcher from the client: the service reads the hits of standing orders every few minutes, asks a model whether
+something must be fixed and how soon, and calls the org's webhook once per episode (what one escalation is about).
+Only `beat resolve`, or Close on the org's page, ends an episode; silence does not. `beat dispatch`, `beat episodes`,
+`beat episode`, `beat resolve` and `beat notes` call this. A resolution is kept as a note on what the episode was
+about, and the dispatcher reads it the next time the same things come up; a note is never wider than its episode
+(what holds more widely belongs in the brief)."""
 from __future__ import annotations
 
 import asyncio
@@ -12,8 +13,6 @@ import sys
 from pathlib import Path
 
 from . import ask
-
-OUTCOMES = ("nothing to fix", "fix later", "fixed")
 
 
 def when(t: float | None) -> str:
@@ -55,8 +54,8 @@ def arguments(sub) -> None:
     one.add_argument("id")
     r = sub.add_parser("resolve", help="close an episode and say what it was; the dispatcher reads it next time")
     r.add_argument("id")
-    r.add_argument("--outcome", required=True, choices=OUTCOMES)
-    r.add_argument("--because", required=True, help="what was found, in words the dispatcher can use next time")
+    r.add_argument("--because", required=True, help="what it was, in words the dispatcher can use next time; 'it stopped, cause "
+                   "not found' is an answer too")
     r.add_argument("--about", action="append", metavar="'HOST KIND'",
                    help="keep the note on these of the episode's things only (default: all of them); repeatable")
     n = sub.add_parser("notes", help="the resolutions the dispatcher reads")
@@ -133,7 +132,7 @@ def main(a) -> None:
         for x in r["episodes"]:
             res = x["resolved"]
             print(f"{x['id']:5} {x['severity']:8} {when(x['opened'])} to {when(x['last'])}  "
-                  + (f"resolved: {res['outcome']}" if res else "open"))
+                  + (f"resolved: {res['because']}" if res else "open"))
             print(f"      {about_text(x['about'])}")
             print(f"      {why(x['answer'])}")
         return
@@ -146,7 +145,7 @@ def main(a) -> None:
         print(f"about: {about_text(x['about'])}")
         if x["resolved"]:
             res = x["resolved"]
-            print(f"resolved {when(res['at'])} by {res['by']}: {res['outcome']}, because {res['because']}")
+            print(f"resolved {when(res['at'])} by {res['by']}: {res['because']}")
         for m in r["moments"]:
             print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
             print(f"  {why(m['answers'][0])}" if m["answers"] else "")
@@ -154,7 +153,7 @@ def main(a) -> None:
                 print(f"  - {k.get('kind')}: {k.get('spread', '')}")
         return
     if a.cmd == "resolve":
-        r = call("episode.resolve", {"id": a.id, "outcome": a.outcome, "because": a.because, "about": a.about})
+        r = call("episode.resolve", {"id": a.id, "because": a.because, "about": a.about})
         if a.json:
             return out(r)
         return print(f"{r['episode']} resolved; note {r['note']} on {'; '.join(r['about'])}")
@@ -165,7 +164,7 @@ def main(a) -> None:
         if a.json:
             return out(r)
         for x in r["notes"]:
-            print(f"{x['id']:4} {when(x['resolved_t'])} {x['episode']} {x['outcome']}, by {x['author']}"
+            print(f"{x['id']:4} {when(x['resolved_t'])} {x['episode']}, by {x['author']}"
                   + (f"  (retired: {x['retired']['because']})" if x["retired"] else ""))
             print(f"     {about_text(x['about'])}")
             print(f"     {x['because']}")
