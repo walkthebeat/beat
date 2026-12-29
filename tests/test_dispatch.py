@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from beat import ask, seal
+from beat import ask, mcp, seal
 from test_order import beat
 
 KEY = seal.signing_key(bytes(range(32)))
@@ -87,6 +87,18 @@ def test_an_episode_is_explained_without_closing_it(service, monkeypatch, capsys
     assert "E1 explained; note 8" in out
     out = beat(monkeypatch, capsys, "episode", "E1")[1]
     assert out.count("put back") == 1 and "by ann: a refund test" in out, "what closed it is said once"
+
+
+def test_an_agent_reads_and_explains_episodes_over_mcp(service):
+    call = lambda name, **args: asyncio.run(mcp._call(name, args))  # noqa: E731
+    one = call("episodes", open=True)["episodes"][0]
+    assert one["id"] == "E1" and one["suspect"] and one["closed"] is None and "t1" not in str(one["about"])
+    assert service[-1][0] == "episodes.list" and service[-1][1]["open"]
+    got = call("episodes", id="E1", text="not an explanation")
+    assert [n["text"] for n in got["explained"]] == ["put back", "a refund test"] and got["looks"][0]["hits"] == ["x: 1 of 3"]
+    assert call("explain", id="E1", text="a refund test")["note"] == 8
+    assert service[-1] == ("episode.explain", {"id": "E1", "because": "a refund test"})
+    assert not call("explain", id="E1")["ok"] and all(f"`{t}`" in mcp.INSTRUCTIONS for t in ("episodes", "explain"))
 
 
 def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):

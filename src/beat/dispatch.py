@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from . import ask
+from .order import ago
 
 
 def when(t: float | None) -> str:
@@ -27,6 +28,29 @@ def about_text(about: list) -> str:
 def why(answer: dict) -> str:
     """The model's answer in a line or two: what it suspects, and who is hurt."""
     return "; ".join(f"{name}: {answer[k]}" for k, name in (("suspect", "suspect"), ("harm_now", "harm now")) if answer.get(k))
+
+
+def brief(e: dict) -> dict:
+    """An episode for an agent: what was called, on what, and how it ended, without the hashes it is matched by."""
+    a, res = e["answer"], e["resolved"]
+    return {"id": e["id"], "severity": e["severity"], "opened": when(e["opened"]), "last_named": when(e["last"]),
+            **{k: a[k] for k in ("title", "suspect", "harm_now", "unexplained") if a.get(k)}, "about": [f"{h} {k}" for h, k, _ in e["about"]],
+            "closed": {"at": when(res["at"]), "by": res["by"], "because": res["because"]} if res else None}
+
+
+async def for_agent(args: dict) -> dict:
+    """The MCP tools `episodes` and `explain`."""
+    if "text" in args:
+        return await ask.api("episode.explain", {"id": args["id"], "because": args["text"]})
+    if not args.get("id"):
+        since = dt.datetime.fromisoformat(ago(args.get("since") or "7d").replace("Z", "+00:00")).timestamp()
+        r = await ask.api("episodes.list", {"since": since, "open": bool(args.get("open"))})
+        return {"episodes": [brief(e) for e in r["episodes"]]}
+    r = await ask.api("episode.get", {"id": args["id"]})
+    return {**brief(r["episode"]),
+            "explained": [{"at": when(n["resolved_t"]), "by": n["author"], "text": n["because"]} for n in r.get("notes", [])],
+            "looks": [{"at": when(m["at"]), "decision": m["decision"], "event": m["event"], "said": why(m["answers"][0]) if m["answers"] else "",
+                       "hits": [f"{k.get('kind')}: {k.get('spread', '')}" for k in m["picture"]]} for m in r["moments"]]}
 
 
 def arguments(sub) -> None:
@@ -96,7 +120,6 @@ def _certify(a) -> None:
 
 
 def main(a) -> None:
-    from .order import ago
     out = lambda r: print(json.dumps(r, indent=1, ensure_ascii=False))
     if a.cmd == "dispatch":
         if a.dispatch_cmd in ("on", "off"):
