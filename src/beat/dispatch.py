@@ -38,10 +38,10 @@ def brief(e: dict) -> dict:
             "closed": {"at": when(res["at"]), "by": res["by"], "because": res["because"]} if res else None}
 
 
-async def for_agent(args: dict) -> dict:
-    """The MCP tools `episodes` and `explain`."""
-    if "text" in args:
-        return await ask.api("episode.explain", {"id": args["id"], "because": args["text"]})
+async def for_agent(name: str, args: dict) -> dict:
+    """The MCP tools `episodes`, `explain` and `resolve`."""
+    if name != "episodes":
+        return await ask.api(f"episode.{name}", {"id": args["id"], "because": args["text"]})
     if not args.get("id"):
         since = dt.datetime.fromisoformat(ago(args.get("since") or "7d").replace("Z", "+00:00")).timestamp()
         r = await ask.api("episodes.list", {"since": since, "open": bool(args.get("open"))})

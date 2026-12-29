@@ -39,7 +39,7 @@ def service(monkeypatch):
                                                 "notes": [], "answers": [{"suspect": "a setting"}], "decision": "escalate",
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
-            return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
+            return {"episode": params["id"], "note": 7, "about": params.get("about") or ["api-3 x", "db-2 y"]}
         if method == "episode.explain":
             return {"episode": params["id"], "note": 8}
         if method in ("notes.list", "note.retire"):
@@ -98,7 +98,9 @@ def test_an_agent_reads_and_explains_episodes_over_mcp(service):
     assert [n["text"] for n in got["explained"]] == ["put back", "a refund test"] and got["looks"][0]["hits"] == ["x: 1 of 3"]
     assert call("explain", id="E1", text="a refund test")["note"] == 8
     assert service[-1] == ("episode.explain", {"id": "E1", "because": "a refund test"})
-    assert not call("explain", id="E1")["ok"] and all(f"`{t}`" in mcp.INSTRUCTIONS for t in ("episodes", "explain"))
+    assert call("resolve", id="E1", text="put back")["ok"] and service[-1] == ("episode.resolve", {"id": "E1", "because": "put back"})
+    assert not call("explain", id="E1")["ok"] and not call("resolve", id="E1")["ok"]
+    assert all(f"`{t}`" in mcp.INSTRUCTIONS for t in ("episodes", "explain", "resolve"))
 
 
 def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):

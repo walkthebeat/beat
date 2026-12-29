@@ -76,7 +76,7 @@ across hosts, `logs` (by survey id) proposes a curated template set, `log_extrac
 over the datasets `changes` (an event log), `series` (time series), `log_minutes` (log lines per minute), `log_values` (per value: 503s per minute), \
 `facts` (every record as a fact, comparable across questions and instances) and `observations` (every record).
 - Watching between questions (tell me if this comes back, keep an eye on these hosts, what happened overnight): a standing order, a list of watchpoints that stays on hosts and sends a hit when something is unlike what it learned. `hits`: what they sent. `orders`: what is in force, and how each host is doing. `set_order` sets one; its description is the guide to picking watchpoints, so read it before you write any. `end_order` ends it. A hit is a lead, not a fault: look into it with `survey` and `run`.
-- What the service called an incident, and what it was: `episodes`; `explain` says what one was, once you know.
+- What the service called an incident, and what it was: `episodes`; `explain` says what one was, once you know; `resolve` closes it too.
 - Which hosts are live: `inventory`. osquery tables: `catalog`, `describe_osquery_table`.
 Before asking every host, think about what the probe takes to collect and to analyse at that size: its answer's \
 size and its time on a host (try it on one first), times the number of hosts. A probe returns what the question \
@@ -235,11 +235,16 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
         types.Tool(name="explain", description=(
             "Say what one of those incidents was, open or already closed: the cause, and what was done about it. It is shown "
             "on the org's timeline under your person's name, and the dispatcher reads it the next time the same thing comes up, so "
-            "write what you confirmed, in a few plain sentences, and say what is still a guess. It closes nothing: closing is the "
-            "person's (`beat resolve`)."),
+            "write what you confirmed, in a few plain sentences, and say what is still a guess. It closes nothing: `resolve` does."),
             inputSchema={"type": "object", "required": ["id", "text"], "properties": {
                 "id": {"type": "string", "description": "The incident, such as E3."},
                 "text": {"type": "string", "maxLength": 4000}}}),
+        types.Tool(name="resolve", description=(
+            "Close an open incident, and say what it was, as `explain` does. The service closes one itself when the counter that "
+            "showed it is back to normal; this is for one it cannot see the end of. Check on the hosts that it is over first."),
+            inputSchema={"type": "object", "required": ["id", "text"], "properties": {
+                "id": {"type": "string", "description": "The incident, such as E3."},
+                "text": {"type": "string", "maxLength": 4000, "description": "What it was, and what ended it."}}}),
         types.Tool(name="set_order", description=SET_ORDER + order.guide(), inputSchema={
             "type": "object", "required": ["watchpoints", "hosts"],
             "properties": {
@@ -540,11 +545,11 @@ async def _call(name: str, args: dict) -> dict:
             return {"ok": False, "error": str(e)}
     if name in ("hits", "orders", "set_order", "end_order"):
         return await _orders(name, args)
-    if name in ("episodes", "explain"):
-        if name == "explain" and not (args.get("id") and args.get("text")):
+    if name in ("episodes", "explain", "resolve"):
+        if name != "episodes" and not (args.get("id") and args.get("text")):
             return {"ok": False, "error": "give `id` and `text`"}
         try:
-            return _fit({"ok": True, **await dispatch.for_agent(args if name == "explain" else {k: v for k, v in args.items() if k != "text"})},
+            return _fit({"ok": True, **await dispatch.for_agent(name, args)},
                         ("episodes", "looks"), "`since`, or one incident with `id`")
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}

@@ -75,6 +75,7 @@ You are not done when you can name a busy process. You are done only when all of
    out wrong, a file that is now watched. If the incident showed something that should have been watched, propose it to the
    SRE for the standing order. If the dispatcher called this incident, say what it was with `explain`: the confirmed cause and what was
    done, in a few sentences. It goes on the timeline, and is read when the same thing comes up again.
+   If it is still open and you checked that it is over, `resolve` closes it and says the same.
 9. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
    agrees. End with what your checks did **not** cover: "nothing else" is a claim about the checks you ran.
 

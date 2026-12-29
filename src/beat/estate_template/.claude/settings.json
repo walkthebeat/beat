@@ -24,6 +24,7 @@
     ],
     "ask": [
       "Bash(@BEAT@ resolve:*)",
+      "mcp__beat__resolve",
       "mcp__beat__set_order",
       "mcp__beat__end_order",
       "Bash(@BEAT@ page push:*)"
