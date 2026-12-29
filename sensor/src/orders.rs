@@ -119,6 +119,7 @@ struct State {
     /// `starting`, `watching`, `failing` (it died and is to be started again), `ended` (its time is over, or a member
     /// ended it), `refused` (held, and no longer allowed); empty before the first order.
     phase: &'static str,
+    /// Why it is not watching; when it is, what it goes without.
     why: Option<String>,
     restarts: u64,
     /// The last order not taken: its version, when it says one, and why.
@@ -346,7 +347,7 @@ async fn watch_once(o: &Orders, order: &Taken, stop: &mut oneshot::Receiver<()>)
     };
     let mut hits = BufReader::new(child.stdout.take().expect("piped"));
     let mut said = BufReader::new(child.stderr.take().expect("piped")).lines();
-    let (mut last, mut odd) = (String::new(), 0u64);
+    let (mut last, mut odd, mut without) = (String::new(), 0u64, None);
     let reading = async {
         let hits = async {
             while let Some(line) = watch::next_line(&mut hits).await {
@@ -359,8 +360,11 @@ async fn watch_once(o: &Orders, order: &Taken, stop: &mut oneshot::Receiver<()>)
         let said = async {
             while let Ok(Some(line)) = said.next_line().await {
                 eprintln!("{line}");
+                if let Some(w) = line.strip_prefix(watch_unit::WITHOUT) {
+                    without = Some(w.to_string());
+                }
                 if line.starts_with(watch::STARTED) {
-                    o.phase("watching", None);
+                    o.phase("watching", without.clone());
                 }
                 // `beat-sensor watch` ends by saying that its unit did. Why is in the line before, when there is one.
                 let only_that = line.starts_with("Error: ") && line.contains(" ended: exit status");

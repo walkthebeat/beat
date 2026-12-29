@@ -56,6 +56,11 @@ struct Options {
     series: Option<PathBuf>,
 }
 
+/// What `beat-sensor watch` says when it goes on without a source that does not work on this host (orders.rs).
+pub const WITHOUT: &str = "watch: without a source: ";
+/// execsnoop that fails this soon was refused by the kernel. One that fails later worked: the whole watch starts again.
+const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn parse(argv: &[String]) -> anyhow::Result<Options> {
     let (mut order, mut probe) = (None, None);
     let mut o = Options {
@@ -87,10 +92,21 @@ fn parse(argv: &[String]) -> anyhow::Result<Options> {
 
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let o = parse(argv)?;
+    if once(&o, true).await? {
+        // Debian keeps perf events for CAP_SYS_ADMIN, which the unit does not get. Its setting does not tell: Ubuntu's is
+        // stricter and lets CAP_PERFMON. So it is tried, each time the watch starts.
+        eprintln!("{WITHOUT}programs are not watched: execsnoop does not run on this kernel");
+        once(&o, false).await?;
+    }
+    Ok(())
+}
+
+/// One run of the units, until the watcher ends or a signal comes. Whether execsnoop was refused, and nothing else was wrong.
+async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
     let order = crate::watch::read_order(&o.order)?;
     let (user, uid) = question_user(&o.user).map_err(anyhow::Error::msg)?;
     let logs = log_binds(&order.logs, &o.probe).await?;
-    let execsnoop = match (order.watchpoints.iter().any(|w| w.source == "exec"), &o.bpf_tools) {
+    let execsnoop = match (programs && order.watchpoints.iter().any(|w| w.source == "exec"), &o.bpf_tools) {
         (true, None) => bail!("the order watches `exec`: --bpf-tools is required"),
         (true, Some(d)) => Some(d.join("execsnoop")),
         (false, _) => None,
@@ -131,7 +147,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         let mut props = exec_props(common(&user, life, &hidden, &o.unit_props));
         props.extend(visible(p)?);
         let args = [&p.display().to_string(), "-U", "--max-args", "1"];
-        exec = Some(Unit::start(&o, &pipes, EXEC, props, &args, None, Out::Pipe(to), Box::new(tokio::io::stderr()))
+        exec = Some(Unit::start(o, &pipes, EXEC, props, &args, None, Out::Pipe(to), Box::new(tokio::io::stderr()))
             .context("starting execsnoop's unit")?);
     }
     let mut props = watch_props(common(&user, life, &hidden, &o.unit_props), logs);
@@ -158,7 +174,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         args.extend(["--series".into(), d.display().to_string()]);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut watcher = Unit::start(&o, &pipes, WATCH, props, &args, between.as_deref(), Out::Copy(Box::new(tokio::io::stdout())),
+    let mut watcher = Unit::start(o, &pipes, WATCH, props, &args, between.as_deref(), Out::Copy(Box::new(tokio::io::stdout())),
                                   Box::new(tokio::io::stderr())).context("starting the watcher's unit")?;
 
     use tokio::signal::unix::{signal, SignalKind};
@@ -176,11 +192,20 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         s
     };
+    let started = std::time::Instant::now();
     let ended = tokio::select! {
         status = watcher.run.wait() => Some(("the watcher", status?)),
         status = without_exec => Some(("execsnoop", status?)),
         _ = term.recv() => None,
         _ = int.recv() => None,
+    };
+    // The watcher ends when a source does, a moment before systemd says so of execsnoop's unit. Refused is an exit with an
+    // error: a signal (no code) is somebody stopping all of this.
+    let refused = match (&ended, &mut exec) {
+        (Some(_), Some(e)) if started.elapsed() < REFUSED_WITHIN => {
+            tokio::time::timeout(std::time::Duration::from_secs(3), e.run.wait()).await.is_ok_and(|s| s.is_ok_and(|s| s.code().is_some_and(|c| c != 0)))
+        }
+        _ => false,
     };
     stop(&o.systemd).await;
     if let Some((.., task)) = looking {
@@ -191,8 +216,9 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         e.finish().await?;
     }
     match ended {
+        _ if refused => Ok(true),
         Some((who, s)) if !s.success() || who == "execsnoop" => bail!("{who} ended: {s}"),
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
