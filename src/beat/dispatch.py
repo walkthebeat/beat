@@ -116,6 +116,8 @@ def main(a) -> None:
             return out(r)
         print(f"dispatch {'on' if r['on'] else 'off'}, last looked {r['last_moment'] or 'never'}; "
               f"a day: {r['asks_day']} moments asked, ${r['cost_day']:.2f}")
+        if f := r.get("failing"):
+            print(f"cannot decide since {f['since']}, the hits are not judged: {f['why']}")
         c = r.get("credential")
         print(f"credential: until {when(c['not_after'])}, by root {c['issuer']}" if c
               else "credential: none, so it cannot ask hosts (`beat dispatch credential`)")

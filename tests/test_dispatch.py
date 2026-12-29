@@ -1,4 +1,6 @@
 """`beat dispatch`, `beat episodes`, `beat episode`, `beat resolve`, `beat notes` against a fake service."""
+import asyncio
+
 import pytest
 
 from beat import ask, seal
@@ -51,6 +53,12 @@ def test_dispatch_is_turned_on_and_set(service, monkeypatch, capsys, tmp_path):
     code, out = beat(monkeypatch, capsys, "dispatch", "on")
     assert service[2] == ("dispatch.set", {"on": True})
     assert "dispatch on" in out and "brief: 8 words" in out and "open: E1" in out
+
+
+def test_a_dispatcher_that_cannot_decide_says_so(service, monkeypatch, capsys):
+    assert "cannot decide" not in beat(monkeypatch, capsys, "dispatch", "status")[1]
+    asyncio.run(ask.api("dispatch.get"))["failing"] = {"since": "2026-12-29T04:03:14Z", "why": "no credit"}
+    assert "cannot decide since 2026-12-29T04:03:14Z, the hits are not judged: no credit" in beat(monkeypatch, capsys, "dispatch", "status")[1]
 
 
 def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
