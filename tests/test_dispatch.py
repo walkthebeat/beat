@@ -38,6 +38,8 @@ def service(monkeypatch):
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
             return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
+        if method == "episode.explain":
+            return {"episode": params["id"], "note": 8}
         if method in ("notes.list", "note.retire"):
             return {"notes": []}
         raise AssertionError(method)
@@ -75,6 +77,12 @@ def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     assert "note 7" in out
     beat(monkeypatch, capsys, "notes", "retire", "7", "--because", "fixed in 41")
     assert ("note.retire", {"id": 7, "because": "fixed in 41"}) in service
+
+
+def test_an_episode_is_explained_without_closing_it(service, monkeypatch, capsys):
+    code, out = beat(monkeypatch, capsys, "explain", "E1", "a release that was slow to start")
+    assert code == 0 and service == [("episode.explain", {"id": "E1", "because": "a release that was slow to start"})]
+    assert "E1 explained; note 8" in out
 
 
 def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):
