@@ -60,9 +60,9 @@ def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     assert "E1" in out and "api-3 log-levels unit=api level=warn" in out
     code, out = beat(monkeypatch, capsys, "episode", "E1")
     assert "(called)" in out and "1 of 3" in out
-    code, out = beat(monkeypatch, capsys, "resolve", "E1", "--outcome", "nothing to fix", "--because", "usual",
+    code, out = beat(monkeypatch, capsys, "resolve", "E1", "--because", "usual",
                      "--about", "api-3 log-levels unit=api level=warn")
-    assert service[-1] == ("episode.resolve", {"id": "E1", "outcome": "nothing to fix", "because": "usual",
+    assert service[-1] == ("episode.resolve", {"id": "E1", "because": "usual",
                                                "about": ["api-3 log-levels unit=api level=warn"]})
     assert "note 7" in out
     beat(monkeypatch, capsys, "notes", "retire", "7", "--because", "fixed in 41")
