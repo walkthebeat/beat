@@ -33,7 +33,9 @@ def service(monkeypatch):
         if method == "episodes.list":
             return {"episodes": [EP]}
         if method == "episode.get":
-            return {"episode": EP, "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
+            said = {"resolved_t": EP["opened"], "author": "ann"}
+            return {"episode": {**EP, "resolved": {"at": EP["last"], "by": "sam", "because": "put back"}},
+                    "notes": [{**said, "because": "put back"}, {**said, "because": "a refund test"}], "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
                                                 "notes": [], "answers": [{"suspect": "a setting"}], "decision": "escalate",
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
@@ -83,6 +85,8 @@ def test_an_episode_is_explained_without_closing_it(service, monkeypatch, capsys
     code, out = beat(monkeypatch, capsys, "explain", "E1", "a release that was slow to start")
     assert code == 0 and service == [("episode.explain", {"id": "E1", "because": "a release that was slow to start"})]
     assert "E1 explained; note 8" in out
+    out = beat(monkeypatch, capsys, "episode", "E1")[1]
+    assert out.count("put back") == 1 and "by ann: a refund test" in out, "what closed it is said once"
 
 
 def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):

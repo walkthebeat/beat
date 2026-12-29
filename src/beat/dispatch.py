@@ -153,7 +153,7 @@ def main(a) -> None:
         if x["resolved"]:
             res = x["resolved"]
             print(f"resolved {when(res['at'])} by {res['by']}: {res['because']}")
-        for n in r.get("notes", []):
+        for n in (n for n in r.get("notes", []) if not x["resolved"] or n["because"] != x["resolved"]["because"]):
             print(f"explained {when(n['resolved_t'])} by {n['author']}: {n['because']}")
         for m in r["moments"]:
             print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
