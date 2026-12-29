@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from beat import ask, seal
+from beat import ask, mcp, seal
 from test_order import beat
 
 KEY = seal.signing_key(bytes(range(32)))
@@ -33,11 +33,15 @@ def service(monkeypatch):
         if method == "episodes.list":
             return {"episodes": [EP]}
         if method == "episode.get":
-            return {"episode": EP, "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
+            said = {"resolved_t": EP["opened"], "author": "ann"}
+            return {"episode": {**EP, "resolved": {"at": EP["last"], "by": "sam", "because": "put back"}},
+                    "notes": [{**said, "because": "put back"}, {**said, "because": "a refund test"}], "moments": [{"at": EP["opened"], "picture": [{"kind": "x", "spread": "1 of 3"}],
                                                 "notes": [], "answers": [{"suspect": "a setting"}], "decision": "escalate",
                                                 "severity": "warning", "event": "called"}]}
         if method == "episode.resolve":
-            return {"episode": params["id"], "note": 7, "about": params["about"] or ["api-3 x", "db-2 y"]}
+            return {"episode": params["id"], "note": 7, "about": params.get("about") or ["api-3 x", "db-2 y"]}
+        if method == "episode.explain":
+            return {"episode": params["id"], "note": 8}
         if method in ("notes.list", "note.retire"):
             return {"notes": []}
         raise AssertionError(method)
@@ -75,6 +79,28 @@ def test_episodes_are_listed_shown_and_resolved(service, monkeypatch, capsys):
     assert "note 7" in out
     beat(monkeypatch, capsys, "notes", "retire", "7", "--because", "fixed in 41")
     assert ("note.retire", {"id": 7, "because": "fixed in 41"}) in service
+
+
+def test_an_episode_is_explained_without_closing_it(service, monkeypatch, capsys):
+    code, out = beat(monkeypatch, capsys, "explain", "E1", "a release that was slow to start")
+    assert code == 0 and service == [("episode.explain", {"id": "E1", "because": "a release that was slow to start"})]
+    assert "E1 explained; note 8" in out
+    out = beat(monkeypatch, capsys, "episode", "E1")[1]
+    assert out.count("put back") == 1 and "by ann: a refund test" in out, "what closed it is said once"
+
+
+def test_an_agent_reads_and_explains_episodes_over_mcp(service):
+    call = lambda name, **args: asyncio.run(mcp._call(name, args))  # noqa: E731
+    one = call("episodes", open=True)["episodes"][0]
+    assert one["id"] == "E1" and one["suspect"] and one["closed"] is None and "t1" not in str(one["about"])
+    assert service[-1][0] == "episodes.list" and service[-1][1]["open"]
+    got = call("episodes", id="E1", text="not an explanation")
+    assert [n["text"] for n in got["explained"]] == ["put back", "a refund test"] and got["looks"][0]["hits"] == ["x: 1 of 3"]
+    assert call("explain", id="E1", text="a refund test")["note"] == 8
+    assert service[-1] == ("episode.explain", {"id": "E1", "because": "a refund test"})
+    assert call("resolve", id="E1", text="put back")["ok"] and service[-1] == ("episode.resolve", {"id": "E1", "because": "put back"})
+    assert not call("explain", id="E1")["ok"] and not call("resolve", id="E1")["ok"]
+    assert all(f"`{t}`" in mcp.INSTRUCTIONS for t in ("episodes", "explain", "resolve"))
 
 
 def test_the_root_certifies_the_dispatchers_key_and_stays_here(service, monkeypatch, capsys, tmp_path):

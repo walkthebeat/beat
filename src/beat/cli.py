@@ -245,7 +245,7 @@ def _main() -> None:
     if a.cmd == "page":
         return page.main(a)
 
-    if a.cmd in ("dispatch", "episodes", "episode", "resolve", "notes"):
+    if a.cmd in ("dispatch", "episodes", "episode", "resolve", "explain", "notes"):
         from . import dispatch
         return dispatch.main(a)
 

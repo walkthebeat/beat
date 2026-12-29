@@ -1,8 +1,9 @@
 """The dispatcher from the client: the service reads the hits of standing orders every few minutes, asks a model whether
 something must be fixed and how soon, and calls the org's webhook once per episode (what one escalation is about).
-Only `beat resolve`, or Close on the org's page, ends an episode; silence does not. `beat dispatch`, `beat episodes`,
-`beat episode`, `beat resolve` and `beat notes` call this. A resolution is kept as a note on what the episode was
-about, and the dispatcher reads it the next time the same things come up; a note is never wider than its episode
+The service ends an episode when the counter that showed it is back to normal; else `beat resolve`, or Close on the
+org's page, does. Silence does not. `beat explain` says what one was, at any time. `beat dispatch`, `beat episodes`,
+`beat episode`, `beat resolve`, `beat explain` and `beat notes` call this. What is said is kept as a note on what the
+episode was about, and the dispatcher reads it the next time the same things come up; a note is never wider than its episode
 (what holds more widely belongs in the brief)."""
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import sys
 from pathlib import Path
 
 from . import ask
+from .order import ago
 
 
 def when(t: float | None) -> str:
@@ -26,6 +28,29 @@ def about_text(about: list) -> str:
 def why(answer: dict) -> str:
     """The model's answer in a line or two: what it suspects, and who is hurt."""
     return "; ".join(f"{name}: {answer[k]}" for k, name in (("suspect", "suspect"), ("harm_now", "harm now")) if answer.get(k))
+
+
+def brief(e: dict) -> dict:
+    """An episode for an agent: what was called, on what, and how it ended, without the hashes it is matched by."""
+    a, res = e["answer"], e["resolved"]
+    return {"id": e["id"], "severity": e["severity"], "opened": when(e["opened"]), "last_named": when(e["last"]),
+            **{k: a[k] for k in ("title", "suspect", "harm_now", "unexplained") if a.get(k)}, "about": [f"{h} {k}" for h, k, _ in e["about"]],
+            "closed": {"at": when(res["at"]), "by": res["by"], "because": res["because"]} if res else None}
+
+
+async def for_agent(name: str, args: dict) -> dict:
+    """The MCP tools `episodes`, `explain` and `resolve`."""
+    if name != "episodes":
+        return await ask.api(f"episode.{name}", {"id": args["id"], "because": args["text"]})
+    if not args.get("id"):
+        since = dt.datetime.fromisoformat(ago(args.get("since") or "7d").replace("Z", "+00:00")).timestamp()
+        r = await ask.api("episodes.list", {"since": since, "open": bool(args.get("open"))})
+        return {"episodes": [brief(e) for e in r["episodes"]]}
+    r = await ask.api("episode.get", {"id": args["id"]})
+    return {**brief(r["episode"]),
+            "explained": [{"at": when(n["resolved_t"]), "by": n["author"], "text": n["because"]} for n in r.get("notes", [])],
+            "looks": [{"at": when(m["at"]), "decision": m["decision"], "event": m["event"], "said": why(m["answers"][0]) if m["answers"] else "",
+                       "hits": [f"{k.get('kind')}: {k.get('spread', '')}" for k in m["picture"]]} for m in r["moments"]]}
 
 
 def arguments(sub) -> None:
@@ -58,13 +83,17 @@ def arguments(sub) -> None:
                    "not found' is an answer too")
     r.add_argument("--about", action="append", metavar="'HOST KIND'",
                    help="keep the note on these of the episode's things only (default: all of them); repeatable")
-    n = sub.add_parser("notes", help="the resolutions the dispatcher reads")
+    x = sub.add_parser("explain", help="say what an episode was, at any time, open or closed: it goes on the org's page, and "
+                       "the dispatcher reads it once the episode is closed. It closes nothing")
+    x.add_argument("id")
+    x.add_argument("text", help="what it was and what was done, in words the dispatcher can use next time (- for stdin)")
+    n = sub.add_parser("notes", help="what episodes were: the notes the dispatcher reads")
     n.add_argument("--retired", action="store_true", help="also those no longer in use")
     ns = n.add_subparsers(dest="notes_cmd")
     rt = ns.add_parser("retire", help="stop the dispatcher reading a note: it no longer holds")
     rt.add_argument("note", type=int)
     rt.add_argument("--because", required=True)
-    for x in (*leaves, st, cr, e, one, r, n, rt):
+    for x in (*leaves, st, cr, e, one, r, x, n, rt):
         x.add_argument("--json", action="store_true", help="print the reply as JSON")
 
 
@@ -91,7 +120,6 @@ def _certify(a) -> None:
 
 
 def main(a) -> None:
-    from .order import ago
     out = lambda r: print(json.dumps(r, indent=1, ensure_ascii=False))
     if a.cmd == "dispatch":
         if a.dispatch_cmd in ("on", "off"):
@@ -148,6 +176,8 @@ def main(a) -> None:
         if x["resolved"]:
             res = x["resolved"]
             print(f"resolved {when(res['at'])} by {res['by']}: {res['because']}")
+        for n in (n for n in r.get("notes", []) if not x["resolved"] or n["because"] != x["resolved"]["because"]):
+            print(f"explained {when(n['resolved_t'])} by {n['author']}: {n['because']}")
         for m in r["moments"]:
             print(f"\n{when(m['at'])} {m['decision']} {m['severity']}" + (f" ({m['event']})" if m["event"] else ""))
             print(f"  {why(m['answers'][0])}" if m["answers"] else "")
@@ -159,6 +189,11 @@ def main(a) -> None:
         if a.json:
             return out(r)
         return print(f"{r['episode']} resolved; note {r['note']} on {'; '.join(r['about'])}")
+    if a.cmd == "explain":
+        r = call("episode.explain", {"id": a.id, "because": sys.stdin.read() if a.text == "-" else a.text})
+        if a.json:
+            return out(r)
+        return print(f"{r['episode']} explained; note {r['note']}")
     if a.cmd == "notes":
         if a.notes_cmd == "retire":
             call("note.retire", {"id": a.note, "because": a.because})

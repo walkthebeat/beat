@@ -9,6 +9,9 @@
       "Bash(@BEAT@ analyze:*)",
       "Bash(@BEAT@ logs:*)",
       "Bash(@BEAT@ hits:*)",
+      "Bash(@BEAT@ episodes:*)",
+      "Bash(@BEAT@ episode:*)",
+      "Bash(@BEAT@ explain:*)",
       "Bash(@BEAT@ order guide:*)",
       "Bash(@BEAT@ order list:*)",
       "Bash(@BEAT@ order show:*)",
@@ -21,6 +24,7 @@
     ],
     "ask": [
       "Bash(@BEAT@ resolve:*)",
+      "mcp__beat__resolve",
       "mcp__beat__set_order",
       "mcp__beat__end_order",
       "Bash(@BEAT@ page push:*)"
