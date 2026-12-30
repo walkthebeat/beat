@@ -13,7 +13,8 @@ pub struct Source {
     pub name: &'static str,
     pub fields: &'static [&'static str],
     pub numeric: bool,
-    /// For a source that says which state each of its keys is in: the states. Its watchpoints are measured by `state`.
+    /// For a source that says what is wrong with each of its keys: what can be. Its watchpoints are measured by `state`,
+    /// and the order's `checks` name these.
     pub states: &'static [&'static str],
 }
 
@@ -91,7 +92,7 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
     }
     within("the number of listeners", order.listeners.len() as u64, 0, b.listeners as u64)?;
     within("the number of connections", order.connections.len() as u64, 0, b.connections as u64)?;
-    check_sockets(order, b)?;
+    check_sockets(order, sources, b)?;
     within("max_keys for all watchpoints together", (s.max_keys * order.watchpoints.len()) as u64, 1, b.keys_total as u64)?;
     let mut ids = HashSet::new();
     for wp in &order.watchpoints {
@@ -128,15 +129,12 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
         if !source.states.is_empty() && source.fields.iter().any(|f| !wp.key.iter().any(|k| k == f)) {
             return bad(format!("its key must be all of {:?}: a state is of one thing", source.fields));
         }
-        if t.state.iter().any(|s| !source.states.contains(&s.as_str())) {
-            return bad(format!("source {:?} has no such state: it has {:?}", wp.source, source.states));
-        }
         let modelled = t.departure.is_some() || t.above.is_some() || t.below.is_some();
         let fits = match wp.measure {
-            Measure::FirstSeen => t.new && !t.always && !modelled && t.state.is_empty(),
-            Measure::Each => t.always && !t.new && !modelled && t.state.is_empty(),
-            Measure::State => !t.state.is_empty() && !t.new && !t.always && !modelled,
-            _ => modelled && !t.new && !t.always && t.state.is_empty(),
+            Measure::FirstSeen => t.new && !t.always && !modelled && !t.state,
+            Measure::Each => t.always && !t.new && !modelled && !t.state,
+            Measure::State => t.state && !t.new && !t.always && !modelled,
+            _ => modelled && !t.new && !t.always && !t.state,
         };
         if !fits {
             return bad("its trigger does not fit its measure: `new` goes with first_seen, `always` with each, \
@@ -179,12 +177,12 @@ fn check_files(files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether each of these can be looked for, with a reason for its `hold_s`.
-fn check_sockets(order: &Order, b: &Bounds) -> Result<(), String> {
+/// Whether each of these can be looked for, with a reason for each number.
+fn check_sockets(order: &Order, sources: &[Source], b: &Bounds) -> Result<(), String> {
     let mut seen = HashSet::new();
-    let listeners = order.listeners.iter().map(|l| ("listener", &l.unit, &l.at, std::slice::from_ref(&l.at), l.hold_s, &l.why));
-    let connections = order.connections.iter().map(|c| ("connection", &c.unit, &c.to, &c.at[..], c.hold_s, &c.why));
-    for (kind, unit, name, at, hold_s, why) in listeners.chain(connections) {
+    let listeners = order.listeners.iter().map(|l| ("listener", &l.unit, &l.at, std::slice::from_ref(&l.at), &l.checks));
+    let connections = order.connections.iter().map(|c| ("connection", &c.unit, &c.to, &c.at[..], &c.checks));
+    for (kind, unit, name, at, checks) in listeners.chain(connections) {
         let bad = |why: String| Err(format!("{kind} {name:?} of {unit:?}: {why}"));
         if unit.is_empty() || unit.len() > 256 || name.is_empty() || name.len() > 256 {
             return bad("its unit and its name must be 1 to 256 bytes long".into());
@@ -195,14 +193,33 @@ fn check_sockets(order: &Order, b: &Bounds) -> Result<(), String> {
         if let Some(a) = at.iter().find(|a| a.len() > 64 || address(a).is_none()) {
             return bad(format!("{a:?} is not ADDRESS:PORT, [ADDRESS]:PORT or *:PORT"));
         }
-        if hold_s > b.hold_s {
-            return bad(format!("hold_s is {hold_s}: at most {}", b.hold_s));
-        }
-        if why.trim().is_empty() || why.len() > 500 {
-            return bad("`why` must say what hold_s was taken from, in 1 to 500 bytes".into());
-        }
         if !seen.insert((kind, unit, name)) {
             return bad("named twice".into());
+        }
+        let states = sources.iter().find(|s| s.name == kind).map_or(&[][..], |s| s.states);
+        if checks.is_empty() {
+            return bad(format!("`checks` names nothing: it can have {states:?}"));
+        }
+        for (state, c) in checks {
+            let bad = |why: String| bad(format!("{state}: {why}"));
+            if !states.contains(&state.as_str()) {
+                return bad(format!("no such check: there are {states:?}"));
+            }
+            if c.hold_s > b.hold_s {
+                return bad(format!("hold_s is {}: at most {}", c.hold_s, b.hold_s));
+            }
+            if c.why.trim().is_empty() || c.why.len() > 500 {
+                return bad("`why` must say what its numbers were taken from, in 1 to 500 bytes".into());
+            }
+            if c.share.is_some() && state != "failing" || c.share.is_some_and(|s| !(s > 0.0 && s <= 1.0)) {
+                return bad("`share` goes with failing, and is above 0 and at most 1".into());
+            }
+            if c.share.is_some() && c.hold_s < 2 {
+                return bad("a share is of the attempts in half of hold_s: at least 2".into());
+            }
+            if c.least.is_some() != (state == "absent") || c.least == Some(0) {
+                return bad("`least`, 1 or more, goes with absent and only with it".into());
+            }
         }
     }
     for (kind, list, empty) in [("listener", "listeners", order.listeners.is_empty()), ("connection", "connections", order.connections.is_empty())] {

@@ -431,16 +431,16 @@ fn file_line(line: &str, t: u64) -> Vec<Observation> {
     vec![obs(t, "file", &[("path", field("path")), ("change", field("change"))])]
 }
 
-/// The state of a port or of a service's connections, as watch_sockets.rs writes it.
+/// What is wrong with a port or with a service's connections, as watch_sockets.rs writes it.
 fn socket_line(line: &str, t: u64) -> Vec<Observation> {
     let Ok(e) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    let field = |k: &str| e[k].as_str().unwrap_or("-").to_string();
+    let field = |k: &str| e[k].as_str().filter(|v| !v.is_empty()).map(String::from);
     let (source, name) = if e["source"] == "listener" { ("listener", "at") } else { ("connection", "to") };
-    let mut o = obs(t, source, &[("unit", field("unit")), (name, field("name")), ("state", field("state"))]);
-    if let Some(since) = e["since"].as_u64() {
-        (o.since, o.count) = (Some(since), e["count"].as_f64());
-        o.fields.insert("peers".into(), field("peers"));
+    let mut o = obs(t, source, &[]);
+    for (to, from) in [("unit", "unit"), (name, "name"), ("state", "state"), ("peers", "peers"), ("outcome", "outcome")] {
+        o.fields.extend(field(from).map(|v| (to.to_string(), v)));
     }
+    (o.since, o.count, o.value) = (e["since"].as_u64(), e["count"].as_f64(), e["share"].as_f64());
     vec![o]
 }
 

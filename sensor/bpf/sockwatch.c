@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
-/* sockwatch to:PORT:MS... from:PORT:MS... listen:PORT...
+/* sockwatch to:PORT:MS[:quiet][:open]... from:PORT:MS[:quiet][:open]... listen:PORT...
  *
  * How the connections to and from these ports of this network namespace fare, and what listens on them: a line of JSON at
  * once, and then one each second.
  *   stuck      the connections that are stuck, or were since the last line, for MS or longer
  *   tried      how the attempts to connect that ended since the last line did
  *   listening  what listens now
+ *   open       with :open, how many connections are open
  * The programs are in sockwatch.bpf.c. The sensor reads this (sensor/src/watch_sockets.rs). */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -38,10 +39,10 @@ static const char *addr(const __u8 *a)
 
 static void stuck(const struct conn *c, int state, __u64 ns)
 {
-	static const char *const STATES[] = { "silent", "lost", "not-reading" };
+	static const char *const STATES[] = { "silent", "lost", "not-reading", "not-answering", "quiet" };
 	if (said < MOST)
 		printf("%s{\"way\":\"%s\",\"port\":%u,\"local\":\"%s\",\"remote\":\"%s\",\"state\":\"%s\",\"ms\":%llu,\"cgroup\":%llu}", sep(),
-		       c->way == TO ? "to" : "from", c->port, addr(c->local), addr(c->remote), STATES[state],
+		       c->way & TO ? "to" : "from", c->port, addr(c->local), addr(c->remote), STATES[state],
 		       (unsigned long long)ns / 1000000, (unsigned long long)c->cgroup);
 }
 
@@ -52,13 +53,59 @@ static int on_ended(void *ctx, void *data, size_t size)
 	return 0;
 }
 
+static void since(const struct conn *c, int state, __u64 at, __u64 now)
+{
+	if (at && now > at && now - at >= c->hold)
+		stuck(c, state, now - at);
+}
+
 static void check(const struct conn *c, __u64 now)
 {
 	int how = c->lost ? LOST : c->full ? NOT_READING : SILENT;
-	__u64 since = c->lost ?: c->full ?: c->way == TO ? c->asked : 0;
 
-	if (since && now > since && now - since >= c->hold)
-		stuck(c, how, now - since);
+	since(c, how, c->lost ?: c->full ?: c->way & TO ? c->asked : 0, now);
+	since(c, NOT_ANSWERING, c->owed, now);
+	since(c, IS_QUIET, c->came, now);
+}
+
+/* Open connections by what they have in common: the end that is watched, and for `to` the unit. */
+static struct { const char *way; __u8 at[16]; __u64 cgroup; __u32 port, n; } open_[8192];
+
+static void count(const struct conn *c)
+{
+	const __u8 *at = c->way & TO ? c->remote : c->local;
+	__u64 cgroup = c->way & TO ? c->cgroup : 0, h = cgroup * 31 + c->port + (c->way & TO);
+
+	for (int i = 0; i < 16; i++)
+		h = h * 31 + at[i];
+	for (size_t i = 0; i < sizeof(open_) / sizeof(*open_); i++) {
+		typeof(*open_) *o = &open_[(h + i) % (sizeof(open_) / sizeof(*open_))];
+		const char *way = c->way & TO ? "to" : "from";
+
+		if (!o->n) {
+			o->way = way;
+			o->port = c->port;
+			o->cgroup = cgroup;
+			memcpy(o->at, at, 16);
+		}
+		if (!strcmp(o->way, way) && o->port == c->port && o->cgroup == cgroup && !memcmp(o->at, at, 16)) {
+			o->n++;
+			return;
+		}
+	}
+}
+
+static const char *how(const struct attempt *a)
+{
+	switch (a->cut ? ECONNRESET : a->err) {
+	case 0: return "reached";
+	case ECONNRESET: return "cut";
+	case ECONNREFUSED: return "refused";
+	case ETIMEDOUT: case GAVE_UP: return "timeout";
+	case EHOSTUNREACH: case ENETUNREACH: return "unreachable";
+	case EADDRNOTAVAIL: return "no port left";
+	default: return strerror(a->err);
+	}
 }
 
 static int look(struct sockwatch_bpf *b, struct ring_buffer *over)
@@ -70,21 +117,25 @@ static int look(struct sockwatch_bpf *b, struct ring_buffer *over)
 	struct timespec ts;
 	__u64 now, n, at, key, *prev;
 	int fd = bpf_map__fd(b->maps.conns), err;
-	__u32 count;
+	__u32 got;
 	void *from = NULL;
 
 	said = 0;
+	memset(open_, 0, sizeof(open_));
 	printf("{\"stuck\":[");
 	ring_buffer__consume(over);
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	now = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 	do {
-		count = BATCH;
-		err = bpf_map_lookup_batch(fd, from, &at, keys, conns, &count, NULL);
+		got = BATCH;
+		err = bpf_map_lookup_batch(fd, from, &at, keys, conns, &got, NULL);
 		if (err && err != -ENOENT)
 			return fprintf(stderr, "sockwatch: reading the connections: %s\n", strerror(-err)), -1;
-		for (__u32 i = 0; i < count; i++)
+		for (__u32 i = 0; i < got; i++) {
 			check(&conns[i], now);
+			if (conns[i].way & OPEN)
+				count(&conns[i]);
+		}
 		from = &at;
 	} while (!err);
 	said = 0;
@@ -96,7 +147,7 @@ static int look(struct sockwatch_bpf *b, struct ring_buffer *over)
 		bpf_map_delete_elem(fd, &a);
 		if (n)
 			printf("%s{\"port\":%u,\"remote\":\"%s\",\"how\":\"%s\",\"n\":%llu,\"cgroup\":%llu}", sep(), a.port, addr(a.remote),
-			       a.cut ? "cut" : !a.err ? "reached" : a.err == GAVE_UP ? "gave up" : strerror(a.err),
+			       how(&a),
 			       (unsigned long long)n, (unsigned long long)a.cgroup);
 	}
 	said = 0;
@@ -106,6 +157,12 @@ static int look(struct sockwatch_bpf *b, struct ring_buffer *over)
 		if (!bpf_map_lookup_elem(fd, &key, &l))
 			printf("%s{\"on\":\"%s\",\"port\":%u,\"v6only\":%s,\"full\":%s}", sep(), addr(l.on), l.port,
 			       l.v6only ? "true" : "false", l.full ? "true" : "false");
+	said = 0;
+	printf("],\"open\":[");
+	for (size_t i = 0; i < sizeof(open_) / sizeof(*open_); i++)
+		if (open_[i].n)
+			printf("%s{\"way\":\"%s\",\"port\":%u,\"at\":\"%s\",\"n\":%u,\"cgroup\":%llu}", sep(), open_[i].way, open_[i].port,
+			       addr(open_[i].at), open_[i].n, (unsigned long long)open_[i].cgroup);
 	printf("]}\n");
 	return fflush(stdout);
 }
@@ -140,11 +197,12 @@ int main(int argc, char **argv)
 		unsigned long long ms = 0;
 
 		n = sscanf(argv[i], "%7[a-z]:%u:%llu", way, &port, &ms);
+		__u32 also = (strstr(argv[i], ":quiet") ? QUIET : 0) | (strstr(argv[i], ":open") ? OPEN : 0);
 		__u8 bit = !strcmp(way, "to") ? TO : !strcmp(way, "from") ? FROM : !strcmp(way, "listen") ? LISTEN : 0;
 		if (n < 2 || !bit || !port || port > 65535 || (bit != LISTEN && !ms))
-			return fprintf(stderr, "sockwatch: %s is not to:PORT:MS, from:PORT:MS or listen:PORT\n", argv[i]), 2;
+			return fprintf(stderr, "sockwatch: %s is not to:PORT:MS, from:PORT:MS (then :quiet, :open) or listen:PORT\n", argv[i]), 2;
 		bpf_map_lookup_elem(bpf_map__fd(b->maps.ports), &port, &p);
-		p.way |= bit;
+		p.way |= bit | also;
 		if (ms && (!p.hold || ms * 1000000 < p.hold))
 			p.hold = ms * 1000000; /* the shortest: the reader has each its own */
 		if (bpf_map_update_elem(bpf_map__fd(b->maps.ports), &port, &p, BPF_ANY))

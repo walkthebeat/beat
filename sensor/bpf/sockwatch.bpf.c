@@ -11,6 +11,10 @@
 
 #define AF_INET 2
 #define AF_INET6 10
+#define EPIPE 32
+#define EADDRNOTAVAIL 99
+#define ECONNRESET 104
+#define ETIMEDOUT 110
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -89,7 +93,7 @@ static __always_inline void remote_of(struct sock *sk, __u8 *to)
 	if (sk->__sk_common.skc_family == AF_INET)
 		v4(to, sk->__sk_common.skc_daddr);
 	else
-		BPF_CORE_READ_INTO(to, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+		bpf_core_read(to, 16, &sk->__sk_common.skc_v6_daddr);
 }
 
 static __always_inline void local_of(struct sock *sk, __u8 *to)
@@ -97,11 +101,11 @@ static __always_inline void local_of(struct sock *sk, __u8 *to)
 	if (sk->__sk_common.skc_family == AF_INET)
 		v4(to, sk->__sk_common.skc_rcv_saddr);
 	else
-		BPF_CORE_READ_INTO(to, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
+		bpf_core_read(to, 16, &sk->__sk_common.skc_v6_rcv_saddr);
 }
 
-/* Its record, made when it is first used, or by on_start. */
-static __always_inline struct conn *conn(struct sock *sk)
+/* Its record, made when it opens, or by on_start. */
+static __always_inline struct conn *conn(struct sock *sk, int state)
 {
 	__u64 id = (__u64)sk;
 	__u16 port, family = sk->__sk_common.skc_family;
@@ -109,12 +113,14 @@ static __always_inline struct conn *conn(struct sock *sk)
 	struct watched_port *p = watched(sk, &port, &way);
 	struct conn *c, new = {};
 
-	if (!p || sk->__sk_common.skc_state != TCP_ESTABLISHED || !here(sk))
+	if (!p || state != TCP_ESTABLISHED || !here(sk))
 		return NULL;
 	c = bpf_map_lookup_elem(&conns, &id);
 	if (c || (family != AF_INET && family != AF_INET6))
 		return c;
-	new.way = way;
+	new.way = way | (p->way & (QUIET | OPEN));
+	if (p->way & QUIET)
+		new.came = bpf_ktime_get_ns();
 	new.port = port;
 	new.hold = p->hold;
 	new.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
@@ -123,6 +129,11 @@ static __always_inline struct conn *conn(struct sock *sk)
 	if (bpf_map_update_elem(&conns, &id, &new, BPF_NOEXIST))
 		__sync_fetch_and_add(&dropped, 1);
 	return bpf_map_lookup_elem(&conns, &id);
+}
+
+static __always_inline struct conn *known(struct sock *sk)
+{
+	return conn(sk, sk->__sk_common.skc_state);
 }
 
 /* It is not stuck in this way any more. Said from here, so that no wait is too short to be seen between two looks. */
@@ -135,7 +146,7 @@ static __always_inline void end(struct conn *c, __u64 *since, __u64 state)
 		return;
 	*since = 0;
 	now = bpf_ktime_get_ns();
-	if (now - began < c->hold || (state == SILENT && c->way == FROM))
+	if (now - began < c->hold || (state == SILENT && c->way & FROM))
 		return;
 	e = bpf_ringbuf_reserve(&over, sizeof(*e), 0);
 	if (!e)
@@ -151,12 +162,17 @@ static __always_inline void end(struct conn *c, __u64 *since, __u64 state)
 SEC("fentry/tcp_sendmsg_locked")
 int BPF_PROG(on_send, struct sock *sk, struct msghdr *msg, size_t size)
 {
-	struct conn *c = conn(sk);
+	struct conn *c = known(sk);
+	struct tcp_sock *tp;
 
-	if (!c)
+	if (!c || !(tp = bpf_skc_to_tcp_sock(sk)))
 		return 0;
-	if (!c->asked)
+	if (c->way & FROM)
+		end(c, &c->owed, NOT_ANSWERING);
+	if (!c->asked || tp->write_seq - c->asked_at >= LARGE) {
 		c->asked = bpf_ktime_get_ns();
+		c->asked_at = tp->write_seq;
+	}
 	if (c->closed && !c->full)
 		c->full = bpf_ktime_get_ns();
 	return 0;
@@ -166,16 +182,25 @@ int BPF_PROG(on_send, struct sock *sk, struct msghdr *msg, size_t size)
 SEC("tp_btf/tcp_probe")
 int BPF_PROG(on_segment, struct sock *sk, struct sk_buff *skb)
 {
-	struct conn *c = conn(sk);
+	struct conn *c = known(sk);
 	struct tcp_sock *tp;
 	struct tcphdr th;
 
 	if (!c || !(tp = bpf_skc_to_tcp_sock(sk)) || bpf_probe_read_kernel(&th, sizeof(th), skb->data))
 		return 0;
-	/* An answer is the next byte, and not one after a hole. */
-	if (c->asked && skb->len > th.doff * 4 && (__s32)(bpf_ntohl(th.seq) - tp->rcv_nxt) <= 0 &&
-	    (__s32)(bpf_ntohl(th.seq) + skb->len - th.doff * 4 - tp->rcv_nxt) > 0)
+	/* What comes is the next byte, and not one after a hole. */
+	if (skb->len > th.doff * 4 && (__s32)(bpf_ntohl(th.seq) - tp->rcv_nxt) <= 0 &&
+	    (__s32)(bpf_ntohl(th.seq) + skb->len - th.doff * 4 - tp->rcv_nxt) > 0) {
 		end(c, &c->asked, SILENT);
+		if (c->way & FROM && (!c->owed || tp->rcv_nxt - c->owed_at >= LARGE)) {
+			c->owed = bpf_ktime_get_ns();
+			c->owed_at = tp->rcv_nxt;
+		}
+		if (c->way & QUIET) {
+			end(c, &c->came, IS_QUIET);
+			c->came = bpf_ktime_get_ns();
+		}
+	}
 	if (c->lost && (__s32)(bpf_ntohl(th.ack_seq) - c->una) > 0)
 		end(c, &c->lost, LOST);
 	c->closed = !th.window;
@@ -186,19 +211,38 @@ int BPF_PROG(on_segment, struct sock *sk, struct sk_buff *skb)
 	return 0;
 }
 
+/* An attempt to connect, or a connection, ended like this. */
+static __always_inline void tried(struct sock *sk, int err, bool cut)
+{
+	struct attempt a = { .err = err, .cut = cut };
+	__u64 one = 1, *n;
+	__u8 way;
+
+	if (!watched(sk, &a.port, &way) || way != TO || !here(sk))
+		return;
+	a.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
+	remote_of(sk, a.remote);
+	n = bpf_map_lookup_elem(&attempts, &a);
+	if (n)
+		__sync_fetch_and_add(n, 1);
+	else
+		bpf_map_update_elem(&attempts, &a, &one, BPF_NOEXIST);
+}
+
 SEC("tp_btf/tcp_retransmit_skb")
 int BPF_PROG(on_retransmit, struct sock *sk, struct sk_buff *skb)
 {
+	struct tcp_sock *tp = bpf_skc_to_tcp_sock(sk);
 	struct conn *c;
-	struct tcp_sock *tp;
 
-	if (!(c = conn(sk)) || c->lost)
+	if (!tp)
 		return 0;
-	tp = bpf_skc_to_tcp_sock(sk);
-	if (tp) {
-		c->una = tp->snd_una;
-		c->lost = bpf_ktime_get_ns();
-	}
+	if (sk->__sk_common.skc_state == TCP_SYN_SENT && tp->total_retrans == 2)
+		tried(sk, sk->sk_err_soft ?: ETIMEDOUT, false);
+	if (!(c = known(sk)) || c->lost)
+		return 0;
+	c->una = tp->snd_una;
+	c->lost = bpf_ktime_get_ns();
 	return 0;
 }
 
@@ -267,7 +311,19 @@ int on_start(struct bpf_iter__tcp *ctx)
 		listens(sk);
 		return 0;
 	}
-	if (!(c = conn(sk)) || c->asked || c->lost || c->full)
+	if (!(c = known(sk)))
+		return 0;
+	sent = tp->lsndtime;
+	came = tp->inet_conn.icsk_ack.lrcvtime;
+	acked = tp->rcv_tstamp;
+	if (c->way & QUIET)
+		c->came = ns - (__u64)(now - came) * tick_ms * 1000000;
+	/* A request that came in the tick of the answer before it is missed: most often it was answered in that tick. */
+	if (c->way & FROM && !c->owed && tp->bytes_received && (!tp->bytes_sent || (__s32)(came - sent) > 0)) {
+		c->owed = ns - (__u64)(now - came) * tick_ms * 1000000;
+		c->owed_at = tp->rcv_nxt;
+	}
+	if (c->asked || c->lost || c->full)
 		return 0;
 	if (tp->packets_out) {
 		if (tp->inet_conn.icsk_retransmits) {
@@ -284,23 +340,21 @@ int on_start(struct bpf_iter__tcp *ctx)
 	/* Whoever sent last waits. An answer and the next request often fall in one tick of this clock. Then the
 	 * acknowledgement tells: an answer brings its own, and a request left without one is acknowledged alone, within
 	 * a quarter of a second. Later ones are of keep-alives, and say nothing. */
-	sent = tp->lsndtime;
-	came = tp->inet_conn.icsk_ack.lrcvtime;
-	acked = tp->rcv_tstamp;
 	if (tp->bytes_acked > 1 && (!tp->bytes_received || (__s32)(sent - came) > 0 ||
-	    (sent == came && acked != came && (acked - came) * tick_ms <= 250)))
+	    (sent == came && acked != came && (acked - came) * tick_ms <= 250))) {
 		c->asked = ns - (__u64)(now - sent) * tick_ms * 1000000;
+		c->asked_at = tp->write_seq;
+	}
 	return 0;
 }
 
 SEC("tp_btf/inet_sock_set_state")
 int BPF_PROG(on_state, struct sock *sk, int before, int after)
 {
-	struct attempt a = {};
-	__u64 id = (__u64)sk, one = 1, *n;
+	struct tcp_sock *tp;
+	__u64 id = (__u64)sk;
 	int err = sk->sk_err;
 	struct conn *c;
-	__u8 way;
 
 	if (sk->sk_protocol != IPPROTO_TCP)
 		return 0;
@@ -308,26 +362,31 @@ int BPF_PROG(on_state, struct sock *sk, int before, int after)
 		listens(sk);
 	if (before == TCP_LISTEN)
 		bpf_map_delete_elem(&listeners, &id);
+	if (after == TCP_ESTABLISHED)
+		conn(sk, after);
 	if (before == TCP_ESTABLISHED && (c = bpf_map_lookup_elem(&conns, &id))) {
+		/* Cut while an answer was to come, by a reset or by an ordinary end. An idle one is closed all day long. That the
+		 * other end is gone matters on an idle one too. */
+		if (c->asked ? after == TCP_CLOSE_WAIT || (after == TCP_CLOSE && err) :
+			       after == TCP_CLOSE && err && err != ECONNRESET && err != EPIPE)
+			tried(sk, err ?: ECONNRESET, true);
 		end(c, &c->lost, LOST); /* the first that holds says it */
 		end(c, &c->full, NOT_READING);
 		end(c, &c->asked, SILENT);
+		end(c, &c->owed, NOT_ANSWERING);
+		end(c, &c->came, IS_QUIET);
 		bpf_map_delete_elem(&conns, &id);
 	}
-	if (before == TCP_SYN_SENT && (after == TCP_ESTABLISHED || after == TCP_CLOSE))
-		a.err = after == TCP_ESTABLISHED ? 0 : err ?: GAVE_UP;
-	else if (before == TCP_ESTABLISHED && after == TCP_CLOSE && err)
-		a.err = err, a.cut = 1;
-	else
+	if (before != TCP_SYN_SENT)
 		return 0;
-	if (!watched(sk, &a.port, &way) || way != TO || !here(sk))
-		return 0;
-	a.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
-	remote_of(sk, a.remote);
-	n = bpf_map_lookup_elem(&attempts, &a);
-	if (n)
-		__sync_fetch_and_add(n, 1);
-	else
-		bpf_map_update_elem(&attempts, &a, &one, BPF_NOEXIST);
+	if (after == TCP_ESTABLISHED)
+		tried(sk, 0, false);
+	else if (after == TCP_CLOSE && (tp = bpf_skc_to_tcp_sock(sk))) {
+		/* What a router said while the program held the socket is kept aside as a soft error. */
+		int soft = sk->sk_err_soft;
+
+		if (tp->total_retrans < 2 || (err && err != ETIMEDOUT && err != soft)) /* else counted then */
+			tried(sk, err ?: soft ?: tp->segs_out ? GAVE_UP : EADDRNOTAVAIL, false);
+	}
 	return 0;
 }

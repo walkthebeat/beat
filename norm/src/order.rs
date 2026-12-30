@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::proportion::Proportion;
-use crate::state::{Lasting, Rule};
+use crate::state::Fault;
 use crate::{Change, CounterSpec, Model, Norm, Season, Shape};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,21 +41,24 @@ pub struct Order {
     pub watchpoints: Vec<Watchpoint>,
 }
 
-impl Order {
-    fn rule<'a>(&self, wp: &'a Watchpoint, key: &BTreeMap<String, String>) -> Rule<'a> {
-        Rule { wanted: &wp.trigger.state, hold: self.hold_s(&wp.source, key), settle: self.settings.interval_s }
-    }
-
-    /// How long the state of one key must last before it is a hit: what the order says for it.
-    fn hold_s(&self, source: &str, key: &BTreeMap<String, String>) -> u64 {
-        let is = |field: &str, value: &str| key.get(field).is_some_and(|v| v == value);
-        match source {
-            "listener" => self.listeners.iter().find(|l| is("unit", &l.unit) && is("at", &l.at)).map_or(0, |l| l.hold_s),
-            "connection" => self.connections.iter().find(|c| is("unit", &c.unit) && is("to", &c.to)).map_or(0, |c| c.hold_s),
-            _ => 0,
-        }
-    }
+/// How one thing about a port or a connection is judged. There are no defaults: only who knows the service and its
+/// protocol can say, and `why` says what they took the numbers from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    /// How long it must last before it is a hit.
+    pub hold_s: u64,
+    /// With `failing`: what share of the attempts must fail, from 0 to 1. Without it, all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
+    /// With `absent`: how many connections there should always be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least: Option<u64>,
+    pub why: String,
 }
+
+/// By the state that it is about, such as `silent`: the sensor's sources say which there are.
+pub type Checks = BTreeMap<String, Check>;
 
 /// A TCP port that a service should be listening on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,10 +68,7 @@ pub struct Listener {
     /// `ADDRESS:PORT` as the service is configured, `0.0.0.0:PORT` or `[::]:PORT` for every address of the host, or
     /// `*:PORT` where any address will do.
     pub at: String,
-    /// How long it must be closed before that is a hit: longer than an ordinary restart. There is no default, because
-    /// only who knows the service can say, and `why` says what they took it from.
-    pub hold_s: u64,
-    pub why: String,
+    pub checks: Checks,
 }
 
 /// Something that a service connects to.
@@ -81,10 +81,7 @@ pub struct Connection {
     pub to: String,
     /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change.
     pub at: Vec<String>,
-    /// How long one connection may be stuck before that is a hit: longer than the slowest ordinary answer. As for a
-    /// listener, there is no default, and `why` says what it was taken from.
-    pub hold_s: u64,
-    pub why: String,
+    pub checks: Checks,
 }
 
 /// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port.
@@ -141,7 +138,7 @@ pub enum Measure {
     FirstSeen,
     /// Every observation.
     Each,
-    /// What the key's `state` is, and for how long. An observation says the state it has from then on.
+    /// What is wrong with the key, as an observation's `state` says, from then on. `fine` is nothing.
     State,
 }
 
@@ -173,10 +170,9 @@ pub struct Trigger {
     pub above: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub below: Option<f64>,
-    /// With `state`: the states that are a hit once one has lasted as long as the order says for that key (`hold_s`). The
-    /// return from it is reported too, and only then: a shorter one says nothing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub state: Vec<String>,
+    /// With `state`: report what is wrong, once for each fault, and its end. What counts is in the order's `checks`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +206,7 @@ pub struct Observation {
     /// How many occurrences this observation stands for (a recording may carry counts); 1 by default.
     #[serde(default)]
     pub count: Option<f64>,
-    /// For a state that one of many connections is in: since when the oldest of them is.
+    /// For a state: since when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
     /// Caused by the sensor itself: dropped before any watchpoint.
@@ -246,6 +242,11 @@ pub struct Hit {
     /// For a state of connections: the addresses at the other end, the first few, and `count` how many connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<String>,
+    /// For `failing`: how most of the attempts ended (`count` is how many failed), and what share of all of them failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
 }
 
 /// One series' value in the interval just closed, and what its model expected (None while it learns), with the
@@ -290,10 +291,7 @@ struct Key {
     who: Option<String>,
     above: bool,
     below: bool,
-    /// For a state: its story, and for one of connections, who is at the other end and how many there are.
-    state: Lasting,
-    peers: Option<String>,
-    stuck: Option<u64>,
+    fault: Fault,
 }
 
 const OTHER: &str = "*other*";
@@ -320,7 +318,7 @@ impl Engine {
         }
         let start = *self.start.get_or_insert(obs.t);
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
-        let mut out = self.due(obs.t); // before a state ends, whether it had lasted long enough
+        let mut out = self.due(obs.t);
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
             if wp.source != obs.source {
                 continue;
@@ -364,9 +362,14 @@ impl Engine {
                             }
                         }
                         Measure::State => {
-                            k.state.saw(obs.fields.get("state").map_or("-", |s| s), obs.t, obs.since);
-                            k.peers = obs.fields.get("peers").cloned();
-                            k.stuck = obs.count.map(|n| n as u64);
+                            let state = obs.fields.get("state").map_or("-", |s| s);
+                            if let Some(by) = k.fault.saw(state, obs.t, obs.since.unwrap_or(obs.t)) {
+                                out.push(Hit {
+                                    change: Some(state.into()), by: Some(by as f64), count: obs.count.map(|n| n as u64), share: obs.value,
+                                    peers: obs.fields.get("peers").cloned(), outcome: obs.fields.get("outcome").cloned(),
+                                    ..hit(&self.order, wp, k.fields.clone(), obs.t, "state")
+                                });
+                            }
                         }
                         Measure::FirstSeen => unreachable!(),
                     }
@@ -376,28 +379,22 @@ impl Engine {
                 }
             }
         }
-        out.extend(self.due(obs.t));
         out
     }
 
-    /// When there is next something to say about a state, if nothing is seen before: `due` says it.
+    /// When a fault will be over if nothing more is seen of it: `due` says so then.
     pub fn due_at(&self) -> Option<u64> {
-        self.order.watchpoints.iter().zip(&self.wires).filter(|(wp, _)| wp.measure == Measure::State)
-            .flat_map(|(wp, wire)| wire.keys.values().filter_map(|k| k.state.next(self.order.rule(wp, &k.fields))))
-            .min()
+        let settle = self.order.settings.interval_s;
+        self.wires.iter().flat_map(|w| w.keys.values().filter_map(|k| k.fault.over_at(settle))).min()
     }
 
-    /// What there is to say about states at `t`: those that have lasted long enough, and those that are over.
+    /// The faults that are over at `t`: a whole interval passed with nothing wrong.
     pub fn due(&mut self, t: u64) -> Vec<Hit> {
         let mut out = Vec::new();
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires).filter(|(wp, _)| wp.measure == Measure::State) {
             for k in wire.keys.values_mut() {
-                for (change, by) in k.state.step(t, self.order.rule(wp, &k.fields)) {
-                    let back = change == "back";
-                    out.push(Hit {
-                        change: Some(change), by: Some(by as f64), peers: k.peers.clone().filter(|_| !back),
-                        count: k.stuck.filter(|_| !back), ..hit(&self.order, wp, k.fields.clone(), t, "state")
-                    });
+                if let Some(by) = k.fault.over(t, self.order.settings.interval_s) {
+                    out.push(Hit { change: Some("back".into()), by: Some(by as f64), ..hit(&self.order, wp, k.fields.clone(), t, "state") });
                 }
             }
         }
@@ -531,6 +528,8 @@ fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, tr
         who: None,
         count: None,
         peers: None,
+        outcome: None,
+        share: None,
     }
 }
 

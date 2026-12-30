@@ -37,6 +37,11 @@ PARAMS = {"type": "object", "description": "The probe's arguments, read with par
 
 HOST = {"type": "string", "description": "Target host: a live sensor's name (see `inventory`)."}
 
+CHECKS = {"type": "object", "description": "What counts as wrong there, by its name (silent, failing, ...: the guide says "
+          "which and when), each with hold_s and why, `share` for failing, `least` for absent.",
+          "additionalProperties": {"type": "object", "required": ["hold_s", "why"], "properties": {
+              "hold_s": {"type": "integer"}, "why": {"type": "string"}, "share": {"type": "number"}, "least": {"type": "integer"}}}}
+
 WHY = {"type": "string", "description": "What this survey is asked for, in a sentence: the hypothesis it tests (\"is "
        "the db pool exhausted on the api hosts?\"). Recorded with the survey (surveys.why), so whoever reads it later "
        "knows why it was asked."}
@@ -262,15 +267,15 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                 "files": {"type": "array", "items": {"type": "string"},
                           "description": "Files and directories to watch for changes, for a watchpoint on `file`."},
                 "listeners": {"type": "array", "items": {
-                    "type": "object", "required": ["unit", "at", "hold_s", "why"], "properties": {
+                    "type": "object", "required": ["unit", "at", "checks"], "properties": {
                         "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, or *:PORT."},
-                        "hold_s": {"type": "integer"}, "why": {"type": "string"}}},
+                        "checks": CHECKS}},
                     "description": "Ports that should be listened on, for a watchpoint on `listener`."},
                 "connections": {"type": "array", "items": {
-                    "type": "object", "required": ["unit", "to", "at", "hold_s", "why"], "properties": {
+                    "type": "object", "required": ["unit", "to", "at", "checks"], "properties": {
                         "unit": {"type": "string"}, "to": {"type": "string", "description": "As the configuration names it."},
                         "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, or *:PORT."},
-                        "hold_s": {"type": "integer"}, "why": {"type": "string"}}},
+                        "checks": CHECKS}},
                     "description": "What services connect to, for a watchpoint on `connection`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},
             }}),

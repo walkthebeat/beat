@@ -122,59 +122,34 @@ fn each_interval_says_what_each_series_measured_and_what_was_expected() {
 }
 
 #[test]
-fn a_state_hits_once_it_has_lasted_and_says_when_it_ends() {
+fn a_state_hits_once_and_so_does_its_end() {
     let order: Order = serde_json::from_str(r#"{
       "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
-      "listeners": [{"unit": "app.service", "at": "0.0.0.0:8000", "hold_s": 30, "why": "a restart takes 10 s"},
-                    {"unit": "db.service", "at": "*:5432", "hold_s": 0, "why": "it is never restarted"}],
-      "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": ["closed"]}}]
+      "connections": [{"unit": "api.service", "to": "db-1:5432", "at": ["10.0.0.1:5432"],
+                       "checks": {"silent": {"hold_s": 3, "why": "queries take 1 s"}, "failing": {"hold_s": 9, "share": 0.1, "why": "one of 4"}}}],
+      "watchpoints": [{"id": "db", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]
     }"#).unwrap();
     let mut e = Engine::new(order);
-    let app = |t, state| obs(t, "listener", &[("unit", "app.service"), ("at", "0.0.0.0:8000"), ("state", state)], None);
-    let db = |t, state| obs(t, "listener", &[("unit", "db.service"), ("at", "*:5432"), ("state", state)], None);
-    let said = |hits: Vec<Hit>| hits.into_iter().map(|h| {
-        assert_eq!((h.trigger.as_str(), h.watchpoint.as_str()), ("state", "ports"));
-        (h.key["unit"].clone(), h.t, h.change.unwrap(), h.by.unwrap())
-    }).collect::<Vec<_>>();
-    let hit = |unit: &str, t, change: &str, by| (format!("{unit}.service"), t, change.to_string(), by);
-
-    assert_eq!(said(e.observe(&app(0, "listening"))), []);
-    assert_eq!(e.due_at(), None);
-    // A restart: shorter than hold_s, so neither its start nor its end is said.
-    assert_eq!(said(e.observe(&app(100, "closed"))), []);
-    assert_eq!(e.due_at(), Some(130));
-    assert_eq!(said(e.due(129)), []);
-    assert_eq!(said(e.observe(&app(129, "listening"))), []);
-    assert_eq!((e.due_at(), said(e.due(500))), (None, vec![]));
-    // It stays closed. Learning does not hold it back, and an interval does not say it again.
-    assert_eq!(said(e.observe(&app(600, "closed"))), []);
-    assert_eq!(said(e.observe(&app(610, "closed"))), [], "the time counts from the first");
-    assert_eq!(said(e.due(630)), [hit("app", 630, "closed", 30.0)]);
-    assert_eq!((said(e.due(700)), said(e.interval(719)), e.due_at()), (vec![], vec![], None));
-    // Each port has a time of its own. With hold_s 0 it is said at once.
-    assert_eq!(said(e.observe(&db(720, "closed"))), [hit("db", 720, "closed", 0.0)]);
-    assert_eq!(said(e.observe(&db(725, "listening"))), [hit("db", 725, "back", 5.0)]);
-    assert_eq!(said(e.observe(&app(900, "listening"))), [hit("app", 900, "back", 300.0)]);
-    // Nobody asked in time: the state had lasted, so both are said.
-    assert_eq!(said(e.observe(&app(1000, "closed"))), []);
-    assert_eq!(said(e.observe(&app(1045, "listening"))), [hit("app", 1045, "closed", 45.0), hit("app", 1045, "back", 45.0)]);
-}
-
-#[test]
-fn a_state_of_connections_names_the_other_end() {
-    let order: Order = serde_json::from_str(r#"{
-      "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
-      "connections": [{"unit": "api.service", "to": "db-1:5432", "at": ["10.0.0.1:5432"], "hold_s": 3, "why": "queries take 1 s"}],
-      "watchpoints": [{"id": "db", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": ["silent", "lost"]}}]
-    }"#).unwrap();
-    let mut e = Engine::new(order);
-    let mut api = obs(100, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", "silent"), ("peers", "10.0.0.1")], None);
-    (api.since, api.count) = (Some(96), Some(2.0));
-    let hits = e.observe(&api);
+    let api = |t, state, since| {
+        let mut o = obs(t, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", state), ("peers", "10.0.0.1")], None);
+        (o.since, o.count) = (since, Some(2.0));
+        o
+    };
+    assert_eq!(e.observe(&api(10, "fine", None)), []);
+    // Learning does not hold it back.
+    let hits = e.observe(&api(100, "silent", Some(96)));
     assert_eq!(hits.len(), 1);
-    assert_eq!((hits[0].change.as_deref(), hits[0].by, hits[0].peers.as_deref(), hits[0].count), (Some("silent"), Some(4.0), Some("10.0.0.1"), Some(2)));
-    assert_eq!(e.observe(&obs(110, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", "fine")], None)), []);
+    assert_eq!((hits[0].trigger.as_str(), hits[0].change.as_deref(), hits[0].by, hits[0].peers.as_deref(), hits[0].count),
+               ("state", Some("silent"), Some(4.0), Some("10.0.0.1"), Some(2)));
+    assert_eq!((e.observe(&api(101, "silent", Some(97))), e.interval(109)), (vec![], vec![]), "said once");
+    let mut failing = api(105, "failing", Some(90));
+    failing.value = Some(0.25);
+    failing.fields.insert("outcome".into(), "refused".into());
+    let also = &e.observe(&failing)[0];
+    assert_eq!((also.change.as_deref(), also.outcome.as_deref(), also.share), (Some("failing"), Some("refused"), Some(0.25)), "another thing is wrong too");
+    assert_eq!((e.observe(&api(110, "fine", None)), e.due(169)), (vec![], vec![]));
     assert_eq!(e.due_at(), Some(170), "over once a whole interval passed without it");
     let back = &e.due(170)[0];
-    assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(14.0), None));
+    assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(20.0), None));
+    assert_eq!((e.due_at(), e.due(500)), (None, vec![]));
 }

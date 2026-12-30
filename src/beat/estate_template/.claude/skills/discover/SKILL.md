@@ -98,8 +98,10 @@ Outputs:
 8. **Propose what to watch.** The inputs that matter belong in a standing order's `files` (`@BEAT@ order guide`,
    "Watching what a program reads"): configuration, links to releases, programs, certificates and keys. Go through every
    input in the models, those of jobs, cron and people too: each is either watched, on the host that has the file, or
-   left out with a reason. Leave out logs, state and what a package upgrade alone changes. Set it only when the SRE
-   agrees.
+   left out with a reason. Leave out logs, state and what a package upgrade alone changes.
+   The ports a service listens on and what it connects to belong in `listeners` and `connections` (the same guide,
+   "Watching the network"). Say which pattern each is, from what you know of the product, and take every number from its
+   configuration or its history: `why` names the setting. Set the order only when the SRE agrees.
 9. **Write the page.** Use the `page` skill: it makes `page.md`, or updates it with what this discovery found. Do it now, while
    you have the discovery in mind.
 10. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top

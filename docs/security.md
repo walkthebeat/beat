@@ -197,7 +197,7 @@ namespace of their own with no IP or packet sockets, and a file system that is e
   it lead to any file. That tells them nothing, as hits go to the order's owner.
 - **Ports and connections** (`sensor/bpf`, `sensor/src/watch_sockets.rs`). sockwatch is a set of programs in the kernel, on the
   sending, the arrival and the retransmission of a segment, and on a socket's changes of state. They keep, for the ports
-  the order names, who is at the other end and since when something waits. They read a segment's header, never what it
+  the order names, who is at the other end, since when something waits, and how attempts to connect ended. They read a segment's header, never what it
   carries, and change nothing. The unit is in the host's network, because sockwatch sees the network it is in, and it may
   not make a socket there. Its lines go to `beat-sensor watch`, which tells the watcher the service and the name that the
   order gave, a state from a closed list, how many connections are in it, and the first five addresses at the other end.
