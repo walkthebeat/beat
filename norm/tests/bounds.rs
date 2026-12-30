@@ -8,7 +8,8 @@ const SOURCES: &[Source] = &[
     Source { name: "log", fields: &["unit", "level"], numeric: false, states: &[] },
     Source { name: "file", fields: &["path", "change"], numeric: false, states: &[] },
     Source { name: "cpu", fields: &[], numeric: true, states: &[] },
-    Source { name: "listener", fields: &["unit", "at"], numeric: false, states: &["closed", "listening"] },
+    Source { name: "listener", fields: &["unit", "at"], numeric: false, states: &["listening", "closed"] },
+    Source { name: "connection", fields: &["unit", "to"], numeric: false, states: &["fine", "silent"] },
 ];
 
 /// A good order as JSON, with one piece of its text replaced.
@@ -111,7 +112,7 @@ fn a_flood_of_one_watchpoint_is_cut_off_and_counted() {
 fn listeners_are_ports_with_a_reason_for_their_time() {
     let good = r#"{"version": 1, "owner": "ops", "expires": EXPIRES,
         "listeners": [{"unit": "app.service", "at": "0.0.0.0:8000", "hold_s": 30, "why": "a restart takes 10 s"}],
-        "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": "closed"}}]}"#
+        "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": ["closed"]}}]}"#
         .replace("EXPIRES", &(NOW + 60).to_string());
     let verdict = |from: &str, to: &str| -> Result<(), String> {
         assert!(good.contains(from), "{from} is in the order");
@@ -132,13 +133,33 @@ fn listeners_are_ports_with_a_reason_for_their_time() {
         ("app.service", "", "unit"),
         (one, &format!("{one}, {one}"), "twice"),
         (one, "", "needs `listeners`"),
+        (r#""listeners": "#, r#""connections": [{"unit": "a", "to": "db:1", "at": ["*:1"], "hold_s": 1, "why": "x"}], "listeners": "#,
+         "needs a watchpoint on `connection`"),
         (r#"["unit", "at"]"#, r#"["unit"]"#, "all of"),
-        (r#"{"state": "closed"}"#, r#"{"state": "gone"}"#, "no such state"),
-        (r#"{"state": "closed"}"#, r#"{"always": true}"#, "does not fit"),
+        (r#"{"state": ["closed"]}"#, r#"{"state": ["gone"]}"#, "no such state"),
+        (r#"{"state": ["closed"]}"#, r#"{"always": true}"#, "does not fit"),
         (r#""measure": "state""#, r#""measure": "each""#, "`state` only"),
         (r#""source": "listener""#, r#""source": "file""#, "needs `files`"),
     ] {
         let e = verdict(from, to).expect_err(to);
         assert!(e.contains(why), "{to}: {e}");
+    }
+}
+
+#[test]
+fn connections_are_named_and_have_addresses() {
+    let verdict = |c: serde_json::Value| {
+        let mut all = serde_json::json!({"unit": "api.service", "to": "db-2:5432", "at": ["10.0.0.2:5432"], "hold_s": 5, "why": "queries end at 5 s"});
+        all.as_object_mut().unwrap().extend(c.as_object().unwrap().clone());
+        let o = serde_json::json!({"version": 1, "owner": "ops", "expires": NOW + 60, "connections": [all], "watchpoints": [
+            {"id": "db", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": ["silent"]}}]});
+        check(&serde_json::from_value(o).map_err(|e: serde_json::Error| e.to_string())?, SOURCES, &Bounds::SENSOR, NOW)
+    };
+    assert_eq!(verdict(serde_json::json!({})), Ok(()));
+    assert_eq!(verdict(serde_json::json!({"unit": "kernel", "at": ["*:2049", "[fd00::1]:2049"]})), Ok(()));
+    for (c, why) in [(serde_json::json!({"at": []}), "1 to 16"), (serde_json::json!({"at": ["db-2:5432"]}), "ADDRESS:PORT"),
+                     (serde_json::json!({"to": ""}), "name"), (serde_json::json!({"why": ""}), "`why`")] {
+        let e = verdict(c.clone()).expect_err(why);
+        assert!(e.contains(why), "{c}: {e}");
     }
 }

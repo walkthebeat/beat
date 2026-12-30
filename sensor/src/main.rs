@@ -63,10 +63,11 @@ mod landlock;
 mod orders;
 mod runner;
 mod seal;
+mod sockets;
 mod wire;
 mod watch;
 mod watch_files;
-mod watch_listeners;
+mod watch_sockets;
 mod watch_unit;
 
 use std::collections::HashMap;

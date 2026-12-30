@@ -127,7 +127,7 @@ fn a_state_hits_once_it_has_lasted_and_says_when_it_ends() {
       "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
       "listeners": [{"unit": "app.service", "at": "0.0.0.0:8000", "hold_s": 30, "why": "a restart takes 10 s"},
                     {"unit": "db.service", "at": "*:5432", "hold_s": 0, "why": "it is never restarted"}],
-      "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": "closed"}}]
+      "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": ["closed"]}}]
     }"#).unwrap();
     let mut e = Engine::new(order);
     let app = |t, state| obs(t, "listener", &[("unit", "app.service"), ("at", "0.0.0.0:8000"), ("state", state)], None);
@@ -158,4 +158,23 @@ fn a_state_hits_once_it_has_lasted_and_says_when_it_ends() {
     // Nobody asked in time: the state had lasted, so both are said.
     assert_eq!(said(e.observe(&app(1000, "closed"))), []);
     assert_eq!(said(e.observe(&app(1045, "listening"))), [hit("app", 1045, "closed", 45.0), hit("app", 1045, "back", 45.0)]);
+}
+
+#[test]
+fn a_state_of_connections_names_the_other_end() {
+    let order: Order = serde_json::from_str(r#"{
+      "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
+      "connections": [{"unit": "api.service", "to": "db-1:5432", "at": ["10.0.0.1:5432"], "hold_s": 3, "why": "queries take 1 s"}],
+      "watchpoints": [{"id": "db", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": ["silent", "lost"]}}]
+    }"#).unwrap();
+    let mut e = Engine::new(order);
+    let mut api = obs(100, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", "silent"), ("peers", "10.0.0.1")], None);
+    (api.since, api.count) = (Some(96), Some(2.0));
+    let hits = e.observe(&api);
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].change.as_deref(), hits[0].by, hits[0].peers.as_deref(), hits[0].count), (Some("silent"), Some(4.0), Some("10.0.0.1"), Some(2)));
+    assert_eq!(e.observe(&obs(110, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", "fine")], None)), []);
+    assert_eq!(e.due_at(), Some(170), "over once a whole interval passed without it");
+    let back = &e.due(170)[0];
+    assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(14.0), None));
 }

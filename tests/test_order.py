@@ -137,8 +137,9 @@ def test_the_mcp_tools(service):
     call("set_order", watchpoints=W, hosts=["a"], files=["/etc/app.conf"])
     assert service.set["files"] == ["/etc/app.conf"]
     port = {"unit": "app.service", "at": "*:80", "hold_s": 30, "why": "a restart takes 8 s"}
-    call("set_order", watchpoints=W, hosts=["a"], listeners=[port])
-    assert service.set["listeners"] == [port]
+    db = {"unit": "app.service", "to": "db:5432", "at": ["10.0.0.1:5432"], "hold_s": 3, "why": "queries end at 5 s"}
+    call("set_order", watchpoints=W, hosts=["a"], listeners=[port], connections=[db])
+    assert service.set["listeners"] == [port] and service.set["connections"] == [db]
     assert "end_order" in call("set_order", watchpoints=[], hosts=["a"])["error"]
     assert "no hosts" in call("set_order", watchpoints=W)["error"]
     assert call("orders", version=1)["order"] and call("orders")["orders"] == []

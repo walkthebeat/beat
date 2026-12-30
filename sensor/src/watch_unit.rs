@@ -11,7 +11,7 @@
 //!                    follows log files), the limits of WATCH_LIMITS.
 //!   beat-watch-exec  execsnoop, only when the order watches `exec`. It needs CAP_PERFMON, which also reads any
 //!                    process's environment, so it is apart: its output is the watcher's stdin.
-//! The files and the ports an order names are looked at from here (watch_files.rs, watch_listeners.rs), and only what
+//! The files and the ports an order names are looked at from here (watch_files.rs, watch_sockets.rs), and only what
 //! changed goes in.
 //! Their streams are named pipes that the unit's own process opens (`beat-sensor watch-io`, then the program). Handing
 //! ours to systemd (`systemd-run --pipe`) fails where SELinux is enforcing: it does not let the bus carry a service's
@@ -140,9 +140,9 @@ async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
         let (p, read, write) = pipes.both("files")?;
         looking.push(("--files", p, read, tokio::spawn(crate::watch_files::watch(order.files.clone(), write))));
     }
-    if !order.listeners.is_empty() {
-        let (p, read, write) = pipes.both("listeners")?;
-        looking.push(("--listeners", p, read, tokio::spawn(crate::watch_listeners::watch(order.listeners.clone(), write))));
+    if !(order.listeners.is_empty() && order.connections.is_empty()) {
+        let (p, read, write) = pipes.both("sockets")?;
+        looking.push(("--sockets", p, read, tokio::spawn(crate::watch_sockets::watch(order.clone(), write))));
     }
     let mut exec = None;
     if let (Some(p), Some(to)) = (&execsnoop, &between) {

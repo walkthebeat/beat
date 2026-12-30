@@ -46,15 +46,16 @@ Start with five to ten watchpoints. Each should have a sentence that says what y
 | `oom` | the kernel killed a process for memory | `process` | memory that ran out |
 | `log` | a line in the journal, or in a file named in `logs` | `unit` (for a file, its path), `level`, `template` (the line with numbers and quoted text taken out) | errors, new kinds of message, a service gone quiet |
 | `file` | a file or directory named in `files` changed | `path`, `change` | a configuration edited, a release switched, a certificate renewed |
-| `listener` | whether a port named in `listeners` is listened on | `unit`, `at` | a service that is down, or runs and takes no connection |
+| `listener` | the state of a port named in `listeners` | `unit`, `at` | a service that is down, or runs and takes no connection |
+| `connection` | the state of a service's connections to what `connections` names | `unit`, `to` | a database that does not answer, a broken path |
 | `cpu`, `memory` | the host's busy or used share, in percent, each interval | none | load, a host running out |
 | `unit-memory` | a service's memory in MiB, each interval | `unit` | leaks |
 | `io` | a disk's traffic in MiB a second, each interval | `device` | a busy or silent disk |
 
 Levels are `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` and `debug`.
 
-**Not watched:** files the order does not name, what a change to a file was and who made it, network connections (only whether
-a port is listened on), disk space, latency, and anything inside an application that it
+**Not watched:** files the order does not name, what a change to a file was and who made it, connections the order does not name,
+disk space, latency, and anything inside an application that it
 does not log. Cover those with a question.
 
 ## Watching what a program reads
@@ -87,29 +88,60 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 - After a hit, ask three things. What does it say now? Who was logged in? Did the program start before the change? If it
   did, it may still be running the old content.
 
-## Watching that a service listens
+## Watching the network
 
-A service can run and still take no connection: it waits for something at its start, it failed to open its port, or it
-opened it on the wrong address. Its unit looks healthy. Name the port as its configuration does:
+Name the ports a service should listen on, and what it connects to. Its configuration says both.
 
 ```json
 {"listeners": [{"unit": "orders-api.service", "at": "0.0.0.0:8000", "hold_s": 30,
                 "why": "a restart took 8 s in the journal, and a deploy restarts it once"}],
+ "connections": [{"unit": "orders-api.service", "to": "db-1:5432", "at": ["10.42.0.168:5432"], "hold_s": 3,
+                  "why": "statement_timeout is 5 s, and the slow query log starts at 500 ms"}],
  "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state",
-                  "trigger": {"state": "closed"}}]}
+                  "trigger": {"state": ["closed", "full", "lost", "not-reading"]}},
+                 {"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state",
+                  "trigger": {"state": ["silent", "lost", "not-reading"]}}]}
 ```
 
-- **`hold_s` is yours to find out.** It is how long the port must stay closed before that is a hit. Take it from this service:
-  how long its restarts took, how long it recovers after a crash. There is no default, and `why` must say what you took it
-  from. When you cannot tell, choose the shorter time and say so.
-- **`at` is what should be open.** `0.0.0.0:8000` or `[::]:8000` is every address of the host, so a service that listens only on
-  `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address. `*:8000` is any address at all.
-- **A port that is closed when the order starts is a hit too,** after `hold_s`.
-- **`closed` is the hit, and `back` follows** when it is open again. `by` is how many seconds it lasted. A restart shorter than
-  `hold_s` says neither. It is looked at every 5 seconds.
-- **Not seen:** UDP, which program has the port, and whether the service answers. A port opened by systemd for a service
-  (a `.socket` unit) is open while the service is down.
-- A sensor from before this source refuses the order, and says that `listeners` is an unknown field. Upgrade it.
+| state | of | means | look at |
+| --- | --- | --- | --- |
+| `closed` | a listener | nothing listens there: the service is down, still starting, or opened another address | the service |
+| `full` | a listener | as many clients wait to be accepted as may: the next ones get no answer | the service: too busy, or stuck |
+| `silent` | a connection | what we asked arrived, and no answer comes | the program at the other end: a lock, a dead disk |
+| `lost` | both | what is sent is not acknowledged, and is sent again | the way there, then the other host |
+| `not-reading` | both | the other end takes no more data | the program at the other end: too slow, or stuck |
+
+A listener's `lost` and `not-reading` are of its clients. The other states, `listening` and `fine`, are the healthy ones.
+
+**`hold_s` is yours to find out.** There is no default, and `why` must say what you took it from. When you cannot tell, choose
+the shorter time and say so.
+
+- For a **listener**, it is longer than an ordinary restart. Take it from how long this service's restarts took.
+- For a **connection**, it is how long *one* request may wait: longer than its slowest ordinary answer, and shorter than the
+  time after which the client gives up, or no wait is ever long enough. Timeouts and slow query settings say both.
+
+**What to name.** In `at`, a listener's `0.0.0.0:8000` or `[::]:8000` is every address of the host, so a service that listens
+only on `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address, and `*:8000` any. For a connection, `to` is the name in
+the configuration, and `at` its addresses, resolved on that host. Use `*:443` where they change. The unit `kernel` is for the
+kernel's own connections, such as NFS (`*:2049`).
+
+**What a hit says.** `change` is the state, or `back` when it is over. `by` is how many seconds it lasted, `peers` the first
+addresses at the other end, and `count` how many connections. A stuck connection is `back` only after a whole `interval_s` without
+one, because each request that hangs is given up in the end, and the next one hangs. With an `interval_s` far below 60, one
+such fault may be reported several times.
+
+**Read both ends.** When an answer is lost on its way back, the client is `silent` and looks as if the server hung. Only the
+server's `lost` says that it was the network. Where only one end is watched, say so.
+
+- **Leave `silent` out** where the client speaks last by habit, such as sending logs or metrics.
+- **Leave `lost` out** for a port open to the internet: people close their laptops.
+- **It is looked at every 5 seconds,** so a wait shorter than that is seen only sometimes. Many waits one after another are seen.
+- **Not seen:** a connection that is refused or times out, UDP, containers with a network of their own, which program has a
+  port, an answer that stops halfway (its server's `lost` shows it), and an error inside a healthy answer. A port that
+  systemd opens for a service (a `.socket` unit) is open while the service is down.
+- On a kernel before 5.9, or with version 1 cgroups, which service made a connection is not known: all of the host's to that
+  address count.
+- A sensor from before these sources refuses the order, and says that `listeners` or `connections` is an unknown field.
 
 ## The parts of a watchpoint
 
@@ -124,7 +156,7 @@ opened it on the wrong address. Its unit looks healthy. Name the port as its con
 | `"each"` | every observation | `{"always": true}` |
 | `"count"` | how many in an interval | `departure`, `above`, `below` |
 | `{"ratio": {"level": "err"}}` | the share of observations that match | `departure`, `above`, `below` |
-| `"state"` | which state it is in, and for how long: only for `listener`, which takes no other | `{"state": "closed"}` |
+| `"state"` | which state it is in, and for how long: only for `listener` and `connection`, which take no other | `{"state": [...]}` |
 | `"value"` | the level itself: only for `cpu`, `memory`, `unit-memory` and `io`, which take no other | `departure`, `above`, `below` |
 
 - **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
@@ -139,7 +171,7 @@ opened it on the wrong address. Its unit looks healthy. Name the port as its con
 
 `settings` are for the whole order: `interval_s` (60), `learn_s` (1200), `max_keys` (1000 a watchpoint; the total over
 all watchpoints is at most 10000). Say `max_keys` when there are more than ten watchpoints. `logs` names up to 8 log
-files to follow, `files` up to 128 files and directories to watch for changes, and `listeners` up to 64 ports.
+files to follow, `files` up to 128 files and directories to watch for changes, and `listeners` and `connections` up to 64 each.
 
 ## A first order
 

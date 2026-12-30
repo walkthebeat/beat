@@ -266,6 +266,12 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                         "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, or *:PORT."},
                         "hold_s": {"type": "integer"}, "why": {"type": "string"}}},
                     "description": "Ports that should be listened on, for a watchpoint on `listener`."},
+                "connections": {"type": "array", "items": {
+                    "type": "object", "required": ["unit", "to", "at", "hold_s", "why"], "properties": {
+                        "unit": {"type": "string"}, "to": {"type": "string", "description": "As the configuration names it."},
+                        "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, or *:PORT."},
+                        "hold_s": {"type": "integer"}, "why": {"type": "string"}}},
+                    "description": "What services connect to, for a watchpoint on `connection`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},
             }}),
         types.Tool(name="end_order", description="End the standing order these hosts run: nothing is watched there "
