@@ -106,7 +106,7 @@ Name the ports a service should listen on, and what it connects to. Its configur
 | state | of | means | look at |
 | --- | --- | --- | --- |
 | `closed` | a listener | nothing listens there: the service is down, still starting, or opened another address | the service |
-| `full` | a listener | as many clients wait to be accepted as may: the next ones get no answer | the service: too busy, or stuck |
+| `full` | a listener | as many clients wait to be accepted as may, and the next one got no answer | the service: too busy, or stuck |
 | `silent` | a connection | what we asked arrived, and no answer comes | the program at the other end: a lock, a dead disk |
 | `lost` | both | what is sent is not acknowledged, and is sent again | the way there, then the other host |
 | `not-reading` | both | the other end takes no more data | the program at the other end: too slow, or stuck |
@@ -127,20 +127,21 @@ kernel's own connections, such as NFS (`*:2049`).
 
 **What a hit says.** `change` is the state, or `back` when it is over. `by` is how many seconds it lasted, `peers` the first
 addresses at the other end, and `count` how many connections. A stuck connection is `back` only after a whole `interval_s` without
-one, because each request that hangs is given up in the end, and the next one hangs. With an `interval_s` far below 60, one
-such fault may be reported several times.
+one, because each request that hangs is given up in the end, and the next one hangs.
 
 **Read both ends.** When an answer is lost on its way back, the client is `silent` and looks as if the server hung. Only the
 server's `lost` says that it was the network. Where only one end is watched, say so.
 
 - **Leave `silent` out** where the client speaks last by habit, such as sending logs or metrics.
 - **Leave `lost` out** for a port open to the internet: people close their laptops.
-- **It is looked at every 5 seconds,** so a wait shorter than that is seen only sometimes. Many waits one after another are seen.
+- **Every wait of `hold_s` or longer is seen,** a single one too. The shortest is one second.
 - **Not seen:** a connection that is refused or times out, UDP, containers with a network of their own, which program has a
   port, an answer that stops halfway (its server's `lost` shows it), and an error inside a healthy answer. A port that
   systemd opens for a service (a `.socket` unit) is open while the service is down.
-- On a kernel before 5.9, or with version 1 cgroups, which service made a connection is not known: all of the host's to that
+- With version 1 cgroups, which service made a connection is not known: all of the host's to that
   address count.
+- Where the kernel does not take the programs that look (`sensor/bpf`), the sensor says that ports and connections are not
+  watched, and goes on with the rest of the order.
 - A sensor from before these sources refuses the order, and says that `listeners` or `connections` is an unknown field.
 
 ## The parts of a watchpoint

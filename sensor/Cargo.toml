@@ -16,6 +16,7 @@ libc = "0.2"             # capture.rs: fallocate(PUNCH_HOLE) on the pcap file
 norm = { package = "beat-norm", path = "../norm" }  # watch.rs: the standing orders engine
 hpke = { version = "0.12", default-features = false, features = ["x25519", "alloc"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"         # without preserve_order: objects serialize with sorted keys (canonical answers, wire.rs)
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }  # enroll.rs: the service's HTTP API

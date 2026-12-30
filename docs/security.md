@@ -171,11 +171,12 @@ faults needed.
 | Hits | 300 an hour from each watchpoint. The rest are counted, and a `quota` hit says how many |
 | The watcher | 256 MiB, 20% of one CPU |
 | The tracing of programs started | 256 MiB, 10% of one CPU |
+| The tracing of ports and connections | 256 MiB, 10% of one CPU, 65,536 connections |
 
 The ceiling on hits is per watchpoint, so that flooding one does not silence another. Flooding does blind the one
 flooded: past its keys, what is new is no longer told apart. It says so once, with an `overflow` hit.
 
-**The units** (`sensor/src/watch_unit.rs`), both as `beat-question`, with the hardening a question has, a network
+**The units** (`sensor/src/watch_unit.rs`), all as `beat-question`, with the hardening a question has, a network
 namespace of their own with no IP or packet sockets, and a file system that is empty but for programs, `/proc` and
 `/sys`:
 
@@ -183,21 +184,23 @@ namespace of their own with no IP or packet sockets, and a file system that is e
 | --- | --- | --- |
 | `beat-watch`: the models and the hits | `/etc/passwd`, the journal, the directories of the order's log files | none; `CAP_DAC_READ_SEARCH` if the order names log files |
 | `beat-watch-exec`: execsnoop, only if the order watches programs | nothing | `CAP_BPF`, `CAP_PERFMON`, `CAP_DAC_READ_SEARCH` |
+| `beat-watch-net`: sockwatch, only if the order watches ports or connections | the host's network, but it can make no socket | `CAP_BPF`, `CAP_PERFMON` |
 
-- **Why two.** On recent kernels `CAP_PERFMON` lets a process read any other's environment, where passwords are. The
-  unit that holds it runs one fixed program, and reads nothing an outsider wrote but programs' names.
+- **Why apart.** On recent kernels `CAP_PERFMON` lets a process read any other's environment, where passwords are. The
+  units that hold it run one fixed program each, and read nothing an outsider wrote but programs' names.
 - **Log files.** One that the secret patterns name is refused (the rule `read()` has), and so is one whose directory
   holds a secret the live check finds, or is as wide as `/etc`, or which is a link out of its directory.
-- **Files watched for changes** (`sensor/src/watch_files.rs`). `beat-sensor watch` looks at them, as root and outside both
+- **Files watched for changes** (`sensor/src/watch_files.rs`). `beat-sensor watch` looks at them, as root and outside the
   units, because the watcher would have to see their directories. It resolves the path and asks for its metadata every 10
   seconds. It never opens a file, so an order may name a secret one: a hit says that a key was replaced, and nothing about
   the key. The watcher is told the path the order named and one word. A user who can change a link on that path can make
   it lead to any file. That tells them nothing, as hits go to the order's owner.
-- **Ports and connections** (`sensor/src/watch_sockets.rs`). `beat-sensor watch` looks for them, outside both units, because
-  the watcher has a network of its own. Every 5 seconds it asks the kernel for the host's TCP sockets and their counters
-  (`sock_diag`, what `ss` uses). It connects to nothing, and what a connection carries is not part of the answer. The
-  watcher is told the service and the name that the order gave, a state from a closed list, how many connections are in it,
-  and the first five addresses at the other end. A listed port says so of its clients too.
+- **Ports and connections** (`sensor/bpf`, `sensor/src/watch_sockets.rs`). sockwatch is a set of programs in the kernel, on the
+  sending, the arrival and the retransmission of a segment, and on a socket's changes of state. They keep, for the ports
+  the order names, who is at the other end and since when something waits. They read a segment's header, never what it
+  carries, and change nothing. The unit is in the host's network, because sockwatch sees the network it is in, and it may
+  not make a socket there. Its lines go to `beat-sensor watch`, which tells the watcher the service and the name that the
+  order gave, a state from a closed list, how many connections are in it, and the first five addresses at the other end.
 - **Series files.** The watcher writes each interval's value of every series, and what its model expected, to
   `/var/lib/beat-sensor/state/series/` (`a.jsonl`, `b.jsonl`: an hour each, so two hours at most), bound read-only into
   each question as `/run/beat-series`. It is the one
@@ -208,7 +211,7 @@ namespace of their own with no IP or packet sockets, and a file system that is e
 - **A source that ends, ends the watcher.** One that went on without it would be blind and not say so.
 - **One watcher a host:** the units' names are fixed, so a second start replaces the first. The units outlive a
   `beat-sensor watch` that is killed outright, until the next start or the order's end.
-- The root-test `watch_sandbox` tries each way out from inside both units, after showing that each works outside them.
+- The root-test `watch_sandbox` tries each way out from inside each unit, after showing that each works outside them.
   CI runs it.
 
 ## A sensor in a Kubernetes pod

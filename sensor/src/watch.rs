@@ -18,7 +18,7 @@
 //!   exec         a program started (execsnoop): program, user (the login user, kept through sudo), unit (`user`
 //!                for a user's own slice); never its arguments, which may hold secrets
 //!   file         a file the order names changed (watch_files.rs, outside this sandbox): path, change; never its content
-//!   listener     the state of a port the order names (watch_sockets.rs, outside this sandbox): unit, at
+//!   listener     the state of a port the order names (sockwatch, through watch_sockets.rs): unit, at
 //!   connection   the state of a service's connections to something the order names (the same): unit, to
 //!   cpu, memory  each interval, the host's busy and used share, in percent
 //!   unit-memory  each interval, each system service's memory, in MiB: unit

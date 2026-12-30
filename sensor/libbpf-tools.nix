@@ -16,15 +16,17 @@ stdenv.mkDerivation {
   # The BPF objects are built by unwrapped clang for the bpf target: no stack protector there, and the kernel's uapi
   # headers (asm-generic/errno.h) after the source's own.
   hardeningDisable = [ "all" ];
+  # sockwatch is ours (bpf/), and built as these are.
   # The watcher (sensor/src/watch.rs) reads execsnoop's lines as they come, through a pipe: stdout line-buffered,
   # or a quiet host's exec waits in the buffer for minutes.
   postPatch = ''
+    cp ${./bpf}/sockwatch* libbpf-tools/
     substituteInPlace libbpf-tools/execsnoop.c --replace-fail \
       'LIBBPF_OPTS(bpf_object_open_opts, open_opts);' \
       'LIBBPF_OPTS(bpf_object_open_opts, open_opts); setvbuf(stdout, NULL, _IOLBF, 0);'
   '';
-  # Each catalog entry names one of these (probe/src/catalog.rs).
-  apps = "biolatency runqlat execsnoop opensnoop tcpconnect tcplife offcputime cpudist syscount";
+  # Each catalog entry names one of these (probe/src/catalog.rs), but for sockwatch: the watcher runs it.
+  apps = "biolatency runqlat execsnoop opensnoop tcpconnect tcplife offcputime cpudist syscount sockwatch";
   # The BPF objects' BTF names their source files: relative to libbpf-tools/, not the build directory (and not mapped
   # to /build: LLVM reads the source lines back through the mapped path). Their type order is not yet reproducible
   # (docs/reproducibility.md).

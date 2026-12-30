@@ -1,10 +1,11 @@
 //! The sources `listener` and `connection`: the ports that an order says should be listened on, and what it says its
 //! services connect to.
 //!
-//! `beat-sensor watch` does the looking, outside the watcher's sandbox (watch_unit.rs): the watcher has a network
-//! namespace of its own, and would see that one's sockets. A look asks the kernel for the host's TCP sockets
-//! (sockets.rs). It opens no connection, so no service ever sees it, and it never sees what a connection carries. What goes
-//! to the watcher is the name the order gave, a state from a closed list, since when, and addresses at the other end.
+//! sockwatch sees them (sensor/bpf): programs in the kernel that follow each send, segment and change of state on the ports an
+//! order names. They open no connection, change nothing, and read no byte of what a connection carries. sockwatch runs in a
+//! unit of its own (watch_unit.rs) and writes a line each second. `beat-sensor watch` reads it here, outside the sandboxes,
+//! because it knows the host's units. What goes to the watcher is the name the order gave, a state from a closed list,
+//! since when, and addresses at the other end.
 //!
 //! A connection is stuck in one of three ways, and each points somewhere else:
 //!   silent       everything we sent arrived, and no answer came: the program at the other end
@@ -15,58 +16,67 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use norm::{address, Order};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use serde::Deserialize;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::sockets::{self, Counters, Socket};
-
-/// `full`: as many connections wait to be accepted as may, so the next client gets no answer.
+/// `full`: as many connections wait to be accepted as may, and a client was turned away.
 pub const LISTENER: &[&str] = &["listening", "closed", "full", "lost", "not-reading"];
 pub const CONNECTION: &[&str] = &["fine", "silent", "lost", "not-reading"];
-/// Judgement: well under the time a restart takes, so that `hold_s` means what it says.
-const EVERY: Duration = Duration::from_secs(5);
 /// Addresses at the other end that are named.
 const PEERS: usize = 5;
 
+/// A line of sockwatch.
+#[derive(Deserialize)]
+pub struct Seen {
+    stuck: Vec<Stuck>,
+    listening: Vec<Listening>,
+}
+
+/// A connection that is stuck, or was since the last line. `way` is `to` the port, or `from` it: then the port is ours.
+#[derive(Deserialize)]
+struct Stuck {
+    way: String,
+    port: u16,
+    local: IpAddr,
+    remote: IpAddr,
+    state: String,
+    ms: u64,
+    cgroup: u64,
+}
+
+#[derive(Deserialize)]
+struct Listening {
+    on: IpAddr,
+    port: u16,
+    v6only: bool,
+    full: bool,
+}
+
+/// What sockwatch is to look at. A wait under a second is every busy server's, so a shorter `hold_s` is a second.
+pub fn arguments(order: &Order) -> Vec<String> {
+    let port = |a: &String| address(a).map_or(0, |(_, port)| port);
+    let ms = |hold_s: u64| hold_s.max(1) * 1000;
+    let clients = order.watchpoints.iter().any(|w| w.source == "listener" && w.trigger.state.iter().any(|s| s == "lost" || s == "not-reading"));
+    let mut args = BTreeSet::new();
+    for l in &order.listeners {
+        args.insert(format!("listen:{}", port(&l.at)));
+        if clients {
+            args.insert(format!("from:{}:{}", port(&l.at), ms(l.hold_s)));
+        }
+    }
+    for c in &order.connections {
+        args.extend(c.at.iter().map(|a| format!("to:{}:{}", port(a), ms(c.hold_s))));
+    }
+    args.into_iter().collect()
+}
+
 type Want = (Option<IpAddr>, u16);
 
-/// How a connection fares, from its counters now and at the look before.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Fares {
-    state: &'static str,
-    since: u64,
-    counters: (u64, u64),
-}
-
-fn fares(before: Option<&Fares>, c: &Counters, t: u64) -> Fares {
-    let counters = (c.acked, c.received);
-    let same = before.filter(|b| b.counters == counters);
-    let is = |state, since| Fares { state, since, counters };
-    if c.unacked > 0 && c.retransmits > 0 || c.unacked == 0 && c.unsent > 0 {
-        // Since nothing more was acknowledged, as far as was seen: the time of the last sending is that of the last try.
-        let state = if c.unacked > 0 { "lost" } else { "not-reading" };
-        // What comes from the other end meanwhile does not matter.
-        return is(state, before.filter(|b| b.state == state && b.counters.0 == c.acked).map_or(t, |b| b.since));
-    }
-    if c.unacked > 0 || c.acked <= 1 {
-        return is("fine", t);
-    }
-    // Whoever sent last waits. Judged once for each exchange: later, a keep-alive moves the time of the last
-    // acknowledgement.
-    if let Some(b) = same.filter(|b| ["fine", "silent"].contains(&b.state)) {
-        return *b;
-    }
-    // An answer and the next request often fall in one tick of the kernel's clock. Then the acknowledgement tells: an
-    // answer brings its own, and a request left without one is acknowledged alone, a little later.
-    let ours_last = c.received == 0 || c.sent_ago < c.received_ago || (c.sent_ago == c.received_ago && c.ack_ago < c.received_ago);
-    if ours_last { is("silent", t.saturating_sub(c.sent_ago as u64 / 1000)) } else { is("fine", t) }
-}
-
 /// Whether what listens on `s` takes what comes to `want`.
-fn takes(want: Want, s: &Socket) -> bool {
-    let (on, port) = s.local;
+fn takes(want: Want, s: &Listening) -> bool {
+    let (on, port) = (s.on, s.port);
     let every = on == IpAddr::from(Ipv6Addr::UNSPECIFIED);
     port == want.1 && match want.0 {
         None => true,
@@ -87,9 +97,11 @@ struct Units {
 }
 
 impl Units {
-    /// Whether a socket was made in `unit`. True where nothing can tell: an old kernel, or cgroups of version 1.
-    fn made(&mut self, unit: &str, cgroup: Option<u64>) -> bool {
-        let Some(id) = cgroup.filter(|_| self.root.join("cgroup.controllers").exists()) else { return true };
+    /// Whether a socket was made in `unit`. True where nothing can tell: cgroups of version 1.
+    fn made(&mut self, unit: &str, id: u64) -> bool {
+        if !self.root.join("cgroup.controllers").exists() {
+            return true;
+        }
         if !self.paths.contains_key(&id) {
             self.paths.clear(); // and with it those that are gone
             walk(self.root, self.root, &mut self.paths);
@@ -133,10 +145,7 @@ struct State {
 
 pub struct Looker {
     watched: Vec<Watched>,
-    /// Whether any watchpoint asks how connections fare: on a busy host they are many more than what listens.
-    connections: bool,
     units: Units,
-    seen: HashMap<u64, Fares>,
 }
 
 impl Looker {
@@ -146,54 +155,35 @@ impl Looker {
             source: "listener", unit: l.unit.clone(), name: l.at.clone(), at: wants(std::slice::from_ref(&l.at)), hold_s: l.hold_s, said: None });
         let connections = order.connections.iter().map(|c| Watched {
             source: "connection", unit: c.unit.clone(), name: c.to.clone(), at: wants(&c.at), hold_s: c.hold_s, said: None });
-        let of_clients = |s: &String| ["lost", "not-reading"].contains(&s.as_str());
         Looker {
             watched: listeners.chain(connections).collect(),
-            connections: !order.connections.is_empty()
-                || order.watchpoints.iter().any(|w| w.source == "listener" && w.trigger.state.iter().any(of_clients)),
             units: Units { root: Path::new("/sys/fs/cgroup"), paths: HashMap::new() },
-            seen: HashMap::new(),
         }
     }
 
-    /// The lines there are to say at `t`: every state at the first look, then what changed, and at every look what is
-    /// stuck, because only a look can say that it still is.
-    pub fn look(&mut self, t: u64) -> std::io::Result<Vec<String>> {
-        let mut listening = Vec::new();
-        if self.watched.iter().any(|w| w.source == "listener") {
-            sockets::each(sockets::LISTEN, false, |s| listening.push(s))?;
-        }
+    /// The lines there are to say at `t`: every state at first, then what changed, and every time what is stuck, because
+    /// only sockwatch can say that it still is.
+    pub fn look(&mut self, seen: &Seen, t: u64) -> Vec<String> {
         // For each of the watched, its connections that are stuck: how, since when, and who is at the other end.
         let mut stuck: Vec<Vec<(&'static str, u64, IpAddr)>> = vec![Vec::new(); self.watched.len()];
-        if self.connections {
-            let mut seen = HashMap::new();
-            sockets::each(sockets::ESTABLISHED, true, |s| {
-                let Some(c) = s.counters else { return };
-                let mut how = None;
-                for (w, stuck) in self.watched.iter().zip(&mut stuck) {
-                    let ours = match w.source {
-                        "listener" => at(w.at[0], s.local),
-                        _ => w.at.iter().any(|a| at(*a, s.remote)) && self.units.made(&w.unit, s.cgroup),
-                    };
-                    if !ours {
-                        continue;
-                    }
-                    let f = *how.get_or_insert_with(|| fares(self.seen.get(&s.cookie), &c, t));
-                    seen.insert(s.cookie, f);
-                    // A server that has answered always sent last: only its clients wait.
-                    if f.state != "fine" && (w.source != "listener" || f.state != "silent") {
-                        stuck.push((f.state, f.since, s.remote.0));
-                    }
+        for s in &seen.stuck {
+            let Some(state) = CONNECTION.iter().find(|c| **c == s.state) else { continue };
+            for (w, stuck) in self.watched.iter().zip(&mut stuck) {
+                let ours = match w.source {
+                    "listener" => s.way == "from" && at(w.at[0], (s.local, s.port)),
+                    _ => s.way == "to" && w.at.iter().any(|a| at(*a, (s.remote, s.port))) && self.units.made(&w.unit, s.cgroup),
+                };
+                if ours {
+                    stuck.push((state, t.saturating_sub(s.ms / 1000), s.remote));
                 }
-            })?;
-            self.seen = seen;
+            }
         }
         let mut out = Vec::new();
         for (w, stuck) in self.watched.iter_mut().zip(stuck) {
             let own = match w.source {
                 "listener" => {
-                    let mut on = listening.iter().filter(|s| takes(w.at[0], s)).peekable();
-                    if on.peek().is_none() { Some("closed") } else { on.any(|s| s.waiting > 0 && s.waiting >= s.backlog).then_some("full") }
+                    let mut on = seen.listening.iter().filter(|s| takes(w.at[0], s)).peekable();
+                    if on.peek().is_none() { Some("closed") } else { on.any(|s| s.full).then_some("full") }
                 }
                 _ => None,
             };
@@ -211,7 +201,7 @@ impl Looker {
                 w.said = Some(state);
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -230,57 +220,26 @@ fn oldest(stuck: &[(&'static str, u64, IpAddr)], hold_s: u64, t: u64) -> Option<
     Some(State { state, stuck: Some((of.iter().map(|(_, since, _)| *since).min()?, names, of.len())) })
 }
 
-/// Looks until `to` closes, and writes what there is to say. A look that fails ends it, and with it the watcher: closed is
-/// not the same as not seen.
-pub async fn watch(order: Order, mut to: impl AsyncWrite + Unpin) -> std::io::Result<()> {
+/// Reads sockwatch's lines, and writes what there is to say. A line that is not one ends it, and with it the watcher: closed
+/// is not the same as not seen.
+pub async fn watch(order: Order, from: impl AsyncBufRead + Unpin, mut to: impl AsyncWrite + Unpin) -> std::io::Result<()> {
     let mut looker = Looker::new(&order);
-    let mut tick = tokio::time::interval(EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        let started = Instant::now();
-        let lines = looker.look(crate::unix_now() as u64).inspect_err(|e| eprintln!("watch: the sockets cannot be seen: {e}"))?;
-        for line in lines {
+    let mut lines = from.lines();
+    while let Some(line) = lines.next_line().await? {
+        let seen = serde_json::from_str(&line).inspect_err(|e| eprintln!("watch: a line of sockwatch: {e}"))?;
+        for line in looker.look(&seen, crate::unix_now() as u64) {
             to.write_all(format!("{line}\n").as_bytes()).await?;
         }
         to.flush().await?;
-        // Never more than a twentieth of a CPU, however many connections there are.
-        tokio::time::sleep(started.elapsed() * 20).await;
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
-
-    const HANGS: Counters = Counters { unacked: 0, retransmits: 0, unsent: 0, acked: 101, received: 50, sent_ago: 4000, received_ago: 4000, ack_ago: 3960 };
-
-    #[test]
-    fn who_waits_is_told_from_who_rests() {
-        let now = |c: &Counters| { let f = fares(None, c, 100); (f.state, f.since) };
-        assert_eq!(now(&HANGS), ("silent", 96), "an answer and the next request in one tick, then an acknowledgement alone");
-        assert_eq!(now(&Counters { ack_ago: 4000, ..HANGS }), ("fine", 100), "the last to come was the answer");
-        assert_eq!(now(&Counters { sent_ago: 3000, ack_ago: 3000, ..HANGS }), ("silent", 97));
-        assert_eq!(now(&Counters { sent_ago: 5000, ..HANGS }), ("fine", 100));
-        assert_eq!(now(&Counters { received: 0, ack_ago: 4000, ..HANGS }), ("silent", 96), "nothing ever came");
-        assert_eq!(now(&Counters { received: 0, acked: 1, ack_ago: 4000, ..HANGS }), ("fine", 100), "nothing was ever asked");
-        // A keep-alive is acknowledged too, long after: it does not turn rest into waiting.
-        let rests = fares(None, &Counters { ack_ago: 4000, ..HANGS }, 100);
-        assert_eq!(fares(Some(&rests), &Counters { sent_ago: 9_000_000, received_ago: 9_000_000, ack_ago: 10, ..HANGS }, 9100), rests);
-    }
-
-    #[test]
-    fn stuck_counts_from_the_last_progress() {
-        let lost = Counters { unacked: 3, retransmits: 2, ..HANGS };
-        let first = fares(None, &lost, 100);
-        assert_eq!((first.state, first.since), ("lost", 100));
-        assert_eq!(fares(Some(&first), &Counters { retransmits: 5, received: 90, ..lost }, 130).since, 100, "what comes in does not matter");
-        assert_eq!(fares(Some(&first), &Counters { acked: 102, ..lost }, 130).since, 130, "some of it arrived");
-        assert_eq!(fares(Some(&first), &HANGS, 130).state, "silent", "it all arrived, and now an answer is due");
-        assert_eq!(fares(None, &Counters { unacked: 3, ..HANGS }, 100).state, "fine", "on its way");
-        assert_eq!(fares(None, &Counters { unsent: 9000, ..HANGS }, 100).state, "not-reading");
-    }
+    use std::time::Duration;
 
     #[test]
     fn many_connections_have_the_state_of_the_worst_that_lasts() {
@@ -303,8 +262,7 @@ mod tests {
             ("0.0.0.0:8000", "127.0.0.1", false), ("10.0.0.5:8000", "127.0.0.1", false),
             ("[::]:8000", "0.0.0.0", false), ("*:8001", "0.0.0.0", false),
         ] {
-            let mut s = Socket { local: (socket.parse().unwrap(), 8000), remote: ("::".parse().unwrap(), 0), cookie: 1, waiting: 0,
-                                 backlog: 1, v6only: false, cgroup: None, counters: None };
+            let mut s = Listening { on: socket.parse().unwrap(), port: 8000, v6only: false, full: false };
             assert_eq!(takes(address(want).unwrap(), &s), is, "{want} with a socket on {socket}");
             s.v6only = true;
             assert_eq!(takes(address(want).unwrap(), &s), is && (socket != "::" || want == "[::]:8000"), "{want}, IPv6 only");
@@ -325,17 +283,41 @@ mod tests {
         }).collect()
     }
 
+    fn seen(json: serde_json::Value) -> Seen {
+        let mut s = serde_json::json!({"stuck": [], "tried": [], "listening": []});
+        s.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+        serde_json::from_value(s).unwrap()
+    }
+
     #[test]
     fn each_port_is_said_at_first_and_when_it_changes() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = l.local_addr().unwrap().to_string();
         let port = |at: &str| serde_json::json!({"unit": "app.service", "at": at, "hold_s": 0, "why": "x"});
-        let mut looker = Looker::new(&order(serde_json::json!({"listeners": [port(&at), port("127.0.0.1:1")]})));
+        let mut looker = Looker::new(&order(serde_json::json!({"listeners": [port("0.0.0.0:8000"), port("127.0.0.1:1")]})));
         let said = |s: &str, at: &str| (at.to_string(), s.to_string(), String::new());
-        assert_eq!(states(looker.look(1).unwrap()), [said("listening", &at), said("closed", "127.0.0.1:1")], "never opened is closed");
-        assert_eq!(looker.look(2).unwrap(), Vec::<String>::new());
-        drop(l);
-        assert_eq!(states(looker.look(3).unwrap()), [said("closed", &at)]);
+        let on = |full: bool| seen(serde_json::json!({"listening": [{"on": "::", "port": 8000, "v6only": false, "full": full}]}));
+        assert_eq!(states(looker.look(&on(false), 1)), [said("listening", "0.0.0.0:8000"), said("closed", "127.0.0.1:1")], "never opened is closed");
+        assert_eq!(looker.look(&on(false), 2), Vec::<String>::new());
+        assert_eq!(states(looker.look(&on(true), 3)), [said("full", "0.0.0.0:8000")]);
+        assert_eq!(states(looker.look(&seen(serde_json::json!({})), 4)), [said("closed", "0.0.0.0:8000")]);
+    }
+
+    #[test]
+    fn a_stuck_connection_is_said_each_time_of_its_end_that_is_watched() {
+        let stuck = |way: &str, state: &str, ms: u64| serde_json::json!({"way": way, "port": 5432, "local": "10.0.0.1", "remote": "10.0.0.2",
+                                                                         "state": state, "ms": ms, "cgroup": 0});
+        let mut o = order(serde_json::json!({"connections": [{"unit": "kernel", "to": "db", "at": ["10.0.0.2:5432"], "hold_s": 3, "why": "x"}],
+                                             "listeners": [{"unit": "pg", "at": "10.0.0.1:5432", "hold_s": 9, "why": "x"}]}));
+        assert_eq!(arguments(&o), ["from:5432:9000", "listen:5432", "to:5432:3000"]);
+        o.watchpoints[0].trigger.state = vec!["closed".into()];
+        assert_eq!(arguments(&o), ["listen:5432", "to:5432:3000"], "a busy port's clients are followed only if somebody asks");
+        let mut looker = Looker::new(&o);
+        // Any cgroup will do, as on a host where nothing can tell.
+        looker.units.root = Path::new("/nonexistent");
+        let mut look = |s: serde_json::Value| states(looker.look(&seen(serde_json::json!({"stuck": [s]})), 100));
+        let said = |name: &str, state: &str, peers: &str| (name.to_string(), state.to_string(), peers.to_string());
+        assert_eq!(look(stuck("to", "silent", 4000)), [said("10.0.0.1:5432", "closed", ""), said("db", "silent", "10.0.0.2")]);
+        assert_eq!(look(stuck("to", "silent", 5000)), [said("db", "silent", "10.0.0.2")], "again: only that says it lasts");
+        assert_eq!(look(stuck("from", "lost", 5000)), [said("db", "fine", "")], "another end's; and what listens is closed first");
     }
 
     const SERVER: &str = r#"
@@ -349,18 +331,20 @@ def serve(port, talk, backlog=64):
 def answers(c):
     for l in c.makefile("rb", 0):
         if l == b"large\n": c.sendall(b"y" * 4000 + b"\n")
+        elif l == b"slow\n": time.sleep(1.5); c.sendall(b"ok\n")
         elif l != b"hang\n": c.sendall(b"ok\n")
-keep = [serve(7001, answers), serve(7002, answers), serve(7003, lambda c: time.sleep(99)), serve(7004, None, 2), serve(7005, answers)]
+keep = [serve(7001, answers), serve(7002, answers), serve(7003, lambda c: time.sleep(99)), serve(7004, None, 2), serve(7005, answers), serve(7006, answers)]
+closes = serve(7009, None); time.sleep(6); closes.close()
 time.sleep(99)"#;
     const CLIENT: &str = r#"
-import socket, time
+import socket, threading, time
 def to(port):
     c = socket.create_connection(("10.99.2.2", port), 3); c.setsockopt(6, 1, 1); keep.append(c); return c
 def ask(c, *what):
     f = c.makefile("rwb", 0)
     for w in what[:-1]: f.write(w); f.readline()
     f.write(what[-1])
-    if what[-1] == b"q\n": f.readline()
+    if what[-1] in (b"q\n", b"slow\n"): f.readline()
 keep = []
 ask(to(7001), b"q\n", b"q\n", b"hang\n")
 ask(to(7001), b"q\n", b"q\n")
@@ -370,11 +354,17 @@ try:
     while True: c.send(b"z" * 65536)
 except BlockingIOError: pass
 for _ in range(3): to(7004)
+def one_more():
+    try: to(7004)
+    except OSError: pass
+threading.Thread(target=one_more, daemon=True).start()
+ask(to(7006), b"q\n", b"slow\n")
 busy = to(7005)
 while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
 
     /// Every state on a real network: a client, a server and a router that drops packets over 1400 bytes, as a firewall may.
-    /// As root: sudo <the test binary> stuck_connections --ignored --nocapture
+    /// As root, with sockwatch (nix build .#libbpf-tools):
+    /// sudo BEAT_TEST_SOCKWATCH=.../bin/sockwatch <the test binary> stuck_connections --ignored --nocapture
     #[test]
     #[ignore]
     fn stuck_connections() {
@@ -398,50 +388,75 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
             ip -n {c} route add default via 10.99.1.1; ip -n {s} route add default via 10.99.2.1
             ip netns exec {r} sysctl -qw net.ipv4.ip_forward=1
             ip netns exec {r} iptables -A FORWARD -s 10.99.2.2 -m length --length 1401:65535 -j DROP"));
-        for (n, script) in [(&s, SERVER), (&c, CLIENT)] {
-            up.1.push(Command::new("ip").args(["netns", "exec", n, "python3", "-Ic", script]).stdin(Stdio::null()).spawn().unwrap());
-            std::thread::sleep(Duration::from_secs(1));
-        }
         // The programs run where this test does.
         let me = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let unit = me.lines().find_map(|l| l.strip_prefix("0::")).unwrap().rsplit('/').next().unwrap().to_string();
-        let to = |unit: &str, port: u16| serde_json::json!({"unit": unit, "to": format!("{unit}:{port}"), "at": [format!("10.99.2.2:{port}")], "hold_s": 3, "why": "x"});
-        let client = order(serde_json::json!({"connections": [to(&unit, 7001), to(&unit, 7002), to(&unit, 7003), to(&unit, 7004), to(&unit, 7005), to("other.service", 7001)]}));
-        let server = order(serde_json::json!({"listeners": ([7001, 7002, 7003, 7004, 7005].map(|p|
+        let to = |unit: &str, port: u16| serde_json::json!({"unit": unit, "to": format!("{unit}:{port}"), "at": [format!("10.99.2.2:{port}")],
+                                                            "hold_s": if port == 7006 { 1 } else { 3 }, "why": "x"});
+        let client = order(serde_json::json!({"connections": [to(&unit, 7001), to(&unit, 7002), to(&unit, 7003), to(&unit, 7004), to(&unit, 7005),
+                                                              to(&unit, 7006), to("other.service", 7001)]}));
+        let server = order(serde_json::json!({"listeners": ([7001, 7002, 7003, 7004, 7005, 7009].map(|p|
             serde_json::json!({"unit": "s", "at": format!("0.0.0.0:{p}"), "hold_s": 3, "why": "x"})))}));
-        // What each end says after 10 s of looking, and the time its state counts from. A thread sees one network.
-        let look = |network: &str, order: Order| {
-            let network = std::fs::File::open(format!("/run/netns/{network}")).unwrap();
+        let sockwatch = std::env::var("BEAT_TEST_SOCKWATCH").expect("BEAT_TEST_SOCKWATCH");
+        // Each thing that one end says over 12 s, once: its name, its state, who is at the other end, how many, and whether it
+        // has lasted as long as the order says.
+        type Said = BTreeSet<(String, String, String, u64, bool)>;
+        let look = |network: &str, order: &Order| -> std::thread::JoinHandle<(Said, Said)> {
+            let mut run = Command::new("ip").args(["netns", "exec", network, &sockwatch]).args(arguments(order)).stdout(Stdio::piped()).spawn().unwrap();
+            let mut looker = Looker::new(order);
             std::thread::spawn(move || {
-                assert_eq!(unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&network), libc::CLONE_NEWNET) }, 0);
-                let mut looker = Looker::new(&order);
-                let mut last = std::collections::BTreeMap::new();
-                for _ in 0..5 {
+                let (mut all, mut last) = (Said::new(), std::collections::BTreeMap::new());
+                let lines = std::io::BufRead::lines(std::io::BufReader::new(run.stdout.take().unwrap()));
+                for line in lines.take(12) {
                     let t = crate::unix_now() as u64;
-                    for l in looker.look(t).unwrap() {
+                    for l in looker.look(&serde_json::from_str(&line.unwrap()).unwrap(), t) {
                         let l: serde_json::Value = serde_json::from_str(&l).unwrap();
-                        let long = l["since"].as_u64().is_none_or(|s| t - s >= 3);
-                        last.insert(l["name"].as_str().unwrap().to_string(), (l["state"].as_str().unwrap().to_string(), l["peers"].as_str().unwrap_or("").to_string(), long));
+                        let f = |k: &str| l[k].as_str().unwrap_or("").to_string();
+                        let hold = if f("name").ends_with(":7006") { 1 } else { 3 };
+                        let said = (f("name"), f("state"), f("peers"), l["count"].as_u64().unwrap_or(0), l["since"].as_u64().is_none_or(|s| t - s >= hold));
+                        all.insert(said.clone());
+                        last.insert(f("name"), said);
                     }
-                    std::thread::sleep(Duration::from_secs(2));
                 }
-                last
+                let _ = (run.kill(), run.wait());
+                (all, last.into_values().collect())
             })
         };
-        let (client, server) = (look(&c, client), look(&s, server));
-        let (client, server) = (client.join().unwrap(), server.join().unwrap());
-        println!("the client's end: {client:#?}\nthe server's end: {server:#?}");
-        let is = |state: &str, peer: &str| (state.to_string(), peer.to_string(), true);
-        assert_eq!(client[&format!("{unit}:7001")], is("silent", "10.99.2.2"));
-        assert_eq!(client[&format!("{unit}:7002")], is("silent", "10.99.2.2"), "the answer was lost, the request was not");
-        assert_eq!(client[&format!("{unit}:7003")], is("not-reading", "10.99.2.2"));
-        assert_eq!(client["other.service:7001"], is("fine", ""), "another service's connection");
-        let busy = &client[&format!("{unit}:7005")];
-        assert!(busy.0 == "fine" || !busy.2, "a busy connection is never stuck for long: {busy:?}");
-        assert_eq!(server["0.0.0.0:7001"], is("listening", ""));
-        assert_eq!(server["0.0.0.0:7002"], is("lost", "10.99.1.2"));
-        assert_eq!(server["0.0.0.0:7003"], is("listening", ""));
-        assert_eq!(server["0.0.0.0:7004"], is("full", ""));
-        assert_eq!(server["0.0.0.0:7005"], is("listening", ""));
+        let mut start = |network: &str, script: &str| {
+            up.1.push(Command::new("ip").args(["netns", "exec", network, "python3", "-Ic", script]).stdin(Stdio::null()).spawn().unwrap());
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        start(&s, SERVER);
+        // One sockwatch at each end from before anything went wrong, and one that finds it all stuck already.
+        let before = (look(&c, &client), look(&s, &server));
+        std::thread::sleep(Duration::from_secs(1));
+        start(&c, CLIENT);
+        std::thread::sleep(Duration::from_secs(2));
+        let after = (look(&c, &client), look(&s, &server));
+        for (when, (client, server)) in [("before", before), ("after", after)] {
+            let ((all, client), (_, server)) = (client.join().unwrap(), server.join().unwrap());
+            println!("{when}: the client's end: {client:#?}\nthe server's end: {server:#?}");
+            let is = |name: &str, state: &str, peer: &str| (name.to_string(), state.to_string(), peer.to_string(), !peer.is_empty() as u64, true);
+            let own = |port: u16| format!("{unit}:{port}");
+            assert_eq!(client, Said::from([
+                is(&own(7001), "silent", "10.99.2.2"),
+                is(&own(7002), "silent", "10.99.2.2"), // the answer was lost, the request was not
+                is(&own(7003), "not-reading", "10.99.2.2"),
+                is(&own(7004), "fine", ""),
+                is(&own(7005), "fine", ""), // busy
+                is(&own(7006), "fine", ""),
+                is("other.service:7001", "fine", ""), // another service's connection
+            ]), "{when}");
+            assert_eq!(server, Said::from([
+                is("0.0.0.0:7001", "listening", ""),
+                is("0.0.0.0:7002", "lost", "10.99.1.2"),
+                is("0.0.0.0:7003", "listening", ""),
+                is("0.0.0.0:7004", "full", ""),
+                is("0.0.0.0:7005", "listening", ""),
+                is("0.0.0.0:7009", "closed", ""),
+            ]), "{when}");
+            assert!(!all.iter().any(|(name, state, ..)| *name == own(7005) && state != "fine"), "a busy connection is never stuck: {all:?}");
+            assert_eq!(all.contains(&is(&own(7006), "silent", "10.99.2.2")), when == "before", "one wait of 1.5 s: {all:?}");
+        }
     }
 }

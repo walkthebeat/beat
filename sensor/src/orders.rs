@@ -361,7 +361,7 @@ async fn watch_once(o: &Orders, order: &Taken, stop: &mut oneshot::Receiver<()>)
             while let Ok(Some(line)) = said.next_line().await {
                 eprintln!("{line}");
                 if let Some(w) = line.strip_prefix(watch_unit::WITHOUT) {
-                    without = Some(w.to_string());
+                    without = Some(without.map_or(w.to_string(), |before: String| format!("{before}; {w}")));
                 }
                 if line.starts_with(watch::STARTED) {
                     o.phase("watching", without.clone());
