@@ -40,7 +40,7 @@ Start with five to ten watchpoints. Each should have a sentence that says what y
 
 | source | one observation is | fields | shows |
 | --- | --- | --- | --- |
-| `exec` | a program started | `program` (its path), `user` (who logged in, also through sudo), `unit` | programs that do not belong, new jobs |
+| `exec` | a program started (not on Debian's kernel: there the rest is watched, and `beat order list` says so) | `program` (its path), `user` (who logged in, also through sudo), `unit` | programs that do not belong, new jobs |
 | `login` | an ssh login accepted | `user`, `method`, `from` | a new person or address |
 | `unit-exit` | a service's main process ended | `unit`, `result` | crashes, restarts, stops |
 | `oom` | the kernel killed a process for memory | `process` | memory that ran out |
