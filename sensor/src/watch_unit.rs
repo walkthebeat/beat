@@ -102,8 +102,8 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let mut without = Vec::new();
     while let Some(refused) = once(&o, &without).await? {
         eprintln!("{WITHOUT}{}", match refused {
-            EXEC => "programs are not watched: execsnoop does not run on this kernel",
-            _ => "ports and connections are not watched: sockwatch does not run on this kernel",
+            EXEC => "programs are not watched: execsnoop did not start here (the journal says why)",
+            _ => "ports and connections are not watched: sockwatch did not start here (the journal says why)",
         });
         without.push(refused);
     }
@@ -181,8 +181,8 @@ async fn once(o: &Options, without: &[&str]) -> anyhow::Result<Option<&'static s
         args.push("--exec".into());
     }
     for (arg, p, ..) in &looking {
-        props.push(format!("BindReadOnlyPaths={}", word(p.parent().expect("made by Pipes"))?));
-        args.extend([arg.to_string(), p.display().to_string()]);
+        props.push(bound(p)?);
+        args.extend([arg.to_string(), inside(p).display().to_string()]);
     }
     if let Some(p) = &o.observations {
         let p = absolute(p)?;
@@ -290,6 +290,18 @@ impl Pipes {
     }
 }
 
+/// Where a unit has a pipe: its directory is right under /run there. systemd makes the directories above a bind, and an old one
+/// (249) makes them root's alone: a unit without CAP_DAC_READ_SEARCH would not get to its own pipe.
+fn inside(pipe: &Path) -> PathBuf {
+    let dir = pipe.parent().and_then(Path::file_name).expect("made by Pipes");
+    Path::new("/run").join(dir).join("pipe")
+}
+
+fn bound(pipe: &Path) -> anyhow::Result<String> {
+    let dir = |p: &Path| word(p.parent().expect("made by Pipes"));
+    Ok(format!("BindReadOnlyPaths={}:{}", dir(pipe)?, dir(&inside(pipe))?))
+}
+
 impl Drop for Pipes {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -326,12 +338,12 @@ impl Unit {
                 p
             }
         };
-        let mut args = vec![me.display().to_string(), "watch-io".into(), out_pipe.display().to_string(), err_pipe.display().to_string(),
-                            stdin.map_or("-".into(), |p| p.display().to_string())];
+        let mut args = vec![me.display().to_string(), "watch-io".into(), inside(&out_pipe).display().to_string(),
+                            inside(&err_pipe).display().to_string(), stdin.map_or("-".into(), |p| inside(p).display().to_string())];
         args.extend(argv.iter().map(|a| a.to_string()));
         props.extend(visible(&me)?);
         for p in [Some(out_pipe.as_path()), Some(&err_pipe), stdin].into_iter().flatten() {
-            props.push(format!("BindReadOnlyPaths={}", word(p.parent().expect("made by Pipes"))?));
+            props.push(bound(p)?);
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         Ok(Unit { run: unit(o, name, &props, &args).stdin(Stdio::null()).spawn()?, copies })
