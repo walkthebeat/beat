@@ -1,6 +1,6 @@
 //! The watcher: runs standing orders on the host's own sources with norm's engine and writes the hits.
 //!
-//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--files PIPE] [--observations FILE] [--series DIR]
+//!   beat-sensor watch-run --order FILE --journalctl PATH --tail PATH [--exec] [--files PIPE] [--listeners PIPE] [--observations FILE] [--series DIR]
 //!
 //! `beat-sensor watch` starts it in its sandbox (watch_unit.rs); it is not for running by hand. Hits go to stdout, one
 //! JSON line each (norm's `Hit`). With `--exec`, execsnoop's lines come in on stdin, from a unit of its own. With
@@ -18,6 +18,8 @@
 //!   exec         a program started (execsnoop): program, user (the login user, kept through sudo), unit (`user`
 //!                for a user's own slice); never its arguments, which may hold secrets
 //!   file         a file the order names changed (watch_files.rs, outside this sandbox): path, change; never its content
+//!   listener     a port the order names is listened on, or not (watch_listeners.rs, outside this sandbox): unit, at, and
+//!                its state
 //!   cpu, memory  each interval, the host's busy and used share, in percent
 //!   unit-memory  each interval, each system service's memory, in MiB: unit
 //!   io           each interval, each disk's reads and writes, in MiB a second: device
@@ -46,16 +48,17 @@ use tokio::sync::mpsc;
 
 /// The sources' names and fields: what an order's watchpoints may use (norm::bounds).
 pub const SOURCES: &[Source] = &[
-    Source { name: "log", fields: &["unit", "level", "template"], numeric: false },
-    Source { name: "oom", fields: &["process"], numeric: false },
-    Source { name: "login", fields: &["user", "method", "from"], numeric: false },
-    Source { name: "unit-exit", fields: &["unit", "result"], numeric: false },
-    Source { name: "exec", fields: &["program", "user", "unit"], numeric: false },
-    Source { name: "file", fields: &["path", "change"], numeric: false },
-    Source { name: "cpu", fields: &[], numeric: true },
-    Source { name: "memory", fields: &[], numeric: true },
-    Source { name: "unit-memory", fields: &["unit"], numeric: true },
-    Source { name: "io", fields: &["device"], numeric: true },
+    Source { name: "log", fields: &["unit", "level", "template"], numeric: false, states: &[] },
+    Source { name: "oom", fields: &["process"], numeric: false, states: &[] },
+    Source { name: "login", fields: &["user", "method", "from"], numeric: false, states: &[] },
+    Source { name: "unit-exit", fields: &["unit", "result"], numeric: false, states: &[] },
+    Source { name: "exec", fields: &["program", "user", "unit"], numeric: false, states: &[] },
+    Source { name: "file", fields: &["path", "change"], numeric: false, states: &[] },
+    Source { name: "listener", fields: &["unit", "at"], numeric: false, states: crate::watch_listeners::STATES },
+    Source { name: "cpu", fields: &[], numeric: true, states: &[] },
+    Source { name: "memory", fields: &[], numeric: true, states: &[] },
+    Source { name: "unit-memory", fields: &["unit"], numeric: true, states: &[] },
+    Source { name: "io", fields: &["device"], numeric: true, states: &[] },
 ];
 /// A field longer than this is cut, so that a key costs a known amount of memory: whoever runs a program or writes a
 /// log line chooses its length.
@@ -82,7 +85,7 @@ pub fn read_order(path: &Path) -> anyhow::Result<Order> {
 
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let (mut order_path, mut journalctl, mut tail, mut keep, mut exec) = (None, None, None, None::<PathBuf>, false);
-    let (mut series_dir, mut files) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut series_dir, mut files, mut listeners) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().map(PathBuf::from).with_context(|| format!("{a} needs a value"));
@@ -93,6 +96,7 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             "--observations" => keep = Some(val()?),
             "--series" => series_dir = Some(val()?),
             "--files" => files = Some(val()?),
+            "--listeners" => listeners = Some(val()?),
             "--exec" => exec = true,
             _ => anyhow::bail!("watch-run: unknown argument {a}: `beat-sensor watch` starts it"),
         }
@@ -130,10 +134,11 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
         tokio::spawn(lines(pipe, "execsnoop".into(), tx.clone(), end.clone(), exec_line));
     }
 
-    if let Some(p) = files {
+    for (p, name, parse) in [(files, "file", file_line as fn(&str, u64) -> Vec<Observation>), (listeners, "listener", listener_line)] {
+        let Some(p) = p else { continue };
         // `beat-sensor watch` has it open for writing already, so its end is the end of the looking.
         let pipe = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&p).with_context(|| p.display().to_string())?;
-        tokio::spawn(lines(pipe, "file".into(), tx.clone(), end.clone(), file_line));
+        tokio::spawn(lines(pipe, name.into(), tx.clone(), end.clone(), parse));
     }
 
     let mut keep = match keep {
@@ -151,7 +156,8 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             eprintln!("watch: the order {version} has expired");
             return Ok(());
         }
-        let wait = Duration::from_secs(close.min(expires).saturating_sub(now()));
+        let next = close.min(expires).min(engine.due_at().unwrap_or(u64::MAX));
+        let wait = Duration::from_secs(next.saturating_sub(now()));
         tokio::select! {
             got = rx.recv() => {
                 let Some(mut obs) = got else { continue };
@@ -165,8 +171,9 @@ pub async fn run(argv: &[String]) -> anyhow::Result<()> {
             }
             Some(source) = ended.recv() => anyhow::bail!("the source {source} ended"),
             _ = tokio::time::sleep(wait) => {
+                emit(&mut out, quota.pass(engine.due(now())))?;
                 if now() < close {
-                    continue; // the order's end comes before the interval's
+                    continue; // a state's time, or the order's end, comes before the interval's
                 }
                 for obs in sampler.sample(close - 1) {
                     record(&mut keep, &obs)?;
@@ -421,6 +428,13 @@ fn file_line(line: &str, t: u64) -> Vec<Observation> {
     let Ok(e) = serde_json::from_str::<Value>(line) else { return Vec::new() };
     let field = |k: &str| e[k].as_str().unwrap_or("-").to_string();
     vec![obs(t, "file", &[("path", field("path")), ("change", field("change"))])]
+}
+
+/// The state of a port the order names, as watch_listeners.rs writes it.
+fn listener_line(line: &str, t: u64) -> Vec<Observation> {
+    let Ok(e) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let field = |k: &str| e[k].as_str().unwrap_or("-").to_string();
+    vec![obs(t, "listener", &[("unit", field("unit")), ("at", field("at")), ("state", field("state"))])]
 }
 
 /// Whether a process is in one of the sensor's units, from /proc/PID/cgroup.

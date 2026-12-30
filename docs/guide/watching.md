@@ -46,13 +46,15 @@ Start with five to ten watchpoints. Each should have a sentence that says what y
 | `oom` | the kernel killed a process for memory | `process` | memory that ran out |
 | `log` | a line in the journal, or in a file named in `logs` | `unit` (for a file, its path), `level`, `template` (the line with numbers and quoted text taken out) | errors, new kinds of message, a service gone quiet |
 | `file` | a file or directory named in `files` changed | `path`, `change` | a configuration edited, a release switched, a certificate renewed |
+| `listener` | whether a port named in `listeners` is listened on | `unit`, `at` | a service that is down, or runs and takes no connection |
 | `cpu`, `memory` | the host's busy or used share, in percent, each interval | none | load, a host running out |
 | `unit-memory` | a service's memory in MiB, each interval | `unit` | leaks |
 | `io` | a disk's traffic in MiB a second, each interval | `device` | a busy or silent disk |
 
 Levels are `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` and `debug`.
 
-**Not watched:** files the order does not name, what a change to a file was and who made it, network connections, disk space, latency, and anything inside an application that it
+**Not watched:** files the order does not name, what a change to a file was and who made it, network connections (only whether
+a port is listened on), disk space, latency, and anything inside an application that it
 does not log. Cover those with a question.
 
 ## Watching what a program reads
@@ -85,6 +87,30 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 - After a hit, ask three things. What does it say now? Who was logged in? Did the program start before the change? If it
   did, it may still be running the old content.
 
+## Watching that a service listens
+
+A service can run and still take no connection: it waits for something at its start, it failed to open its port, or it
+opened it on the wrong address. Its unit looks healthy. Name the port as its configuration does:
+
+```json
+{"listeners": [{"unit": "orders-api.service", "at": "0.0.0.0:8000", "hold_s": 30,
+                "why": "a restart took 8 s in the journal, and a deploy restarts it once"}],
+ "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state",
+                  "trigger": {"state": "closed"}}]}
+```
+
+- **`hold_s` is yours to find out.** It is how long the port must stay closed before that is a hit. Take it from this service:
+  how long its restarts took, how long it recovers after a crash. There is no default, and `why` must say what you took it
+  from. When you cannot tell, choose the shorter time and say so.
+- **`at` is what should be open.** `0.0.0.0:8000` or `[::]:8000` is every address of the host, so a service that listens only on
+  `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address. `*:8000` is any address at all.
+- **A port that is closed when the order starts is a hit too,** after `hold_s`.
+- **`closed` is the hit, and `back` follows** when it is open again. `by` is how many seconds it lasted. A restart shorter than
+  `hold_s` says neither. It is looked at every 5 seconds.
+- **Not seen:** UDP, which program has the port, and whether the service answers. A port opened by systemd for a service
+  (a `.socket` unit) is open while the service is down.
+- A sensor from before this source refuses the order, and says that `listeners` is an unknown field. Upgrade it.
+
 ## The parts of a watchpoint
 
 ```json
@@ -98,6 +124,7 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 | `"each"` | every observation | `{"always": true}` |
 | `"count"` | how many in an interval | `departure`, `above`, `below` |
 | `{"ratio": {"level": "err"}}` | the share of observations that match | `departure`, `above`, `below` |
+| `"state"` | which state it is in, and for how long: only for `listener`, which takes no other | `{"state": "closed"}` |
 | `"value"` | the level itself: only for `cpu`, `memory`, `unit-memory` and `io`, which take no other | `departure`, `above`, `below` |
 
 - **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
@@ -112,7 +139,7 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 
 `settings` are for the whole order: `interval_s` (60), `learn_s` (1200), `max_keys` (1000 a watchpoint; the total over
 all watchpoints is at most 10000). Say `max_keys` when there are more than ten watchpoints. `logs` names up to 8 log
-files to follow, and `files` up to 128 files and directories to watch for changes.
+files to follow, `files` up to 128 files and directories to watch for changes, and `listeners` up to 64 ports.
 
 ## A first order
 
@@ -199,8 +226,8 @@ No hits means nothing only where the state is `watching`.
 
 | field | means |
 | --- | --- |
-| `trigger` | `new`, `always`, `departure`, `above`, `below`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
-| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back` |
+| `trigger` | `new`, `always`, `departure`, `above`, `below`, `state`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
+| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back`; for a state, its name and `back` |
 | `by`, `score` | how far from normal, in the measure's unit and as a measure of how unlikely |
 | `who` | the person who logged in, where known |
 | `template` | `sha256:…`. Log text stays on the host, because it may hold secrets. The hash says "a new kind of line from this unit". To read it, ask for that unit's log around that time |

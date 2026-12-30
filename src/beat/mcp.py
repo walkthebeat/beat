@@ -252,7 +252,7 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                     "type": "object", "required": ["id", "source", "measure", "trigger"], "properties": {
                         "id": {"type": "string"}, "source": {"type": "string"},
                         "key": {"type": "array", "items": {"type": "string"}},
-                        "measure": {"description": "first_seen, each, count, value, or {\"ratio\": {field: value}}."},
+                        "measure": {"description": "first_seen, each, count, value, state, or {\"ratio\": {field: value}}."},
                         "model": {"description": "Leave out, but for a daily rhythm."},
                         "trigger": {"type": "object"}}}},
                 "hosts": {"type": "array", "items": {"type": "string"}, "minItems": 1,
@@ -261,6 +261,11 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                 "logs": {"type": "array", "items": {"type": "string"}, "description": "Log files to follow."},
                 "files": {"type": "array", "items": {"type": "string"},
                           "description": "Files and directories to watch for changes, for a watchpoint on `file`."},
+                "listeners": {"type": "array", "items": {
+                    "type": "object", "required": ["unit", "at", "hold_s", "why"], "properties": {
+                        "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, or *:PORT."},
+                        "hold_s": {"type": "integer"}, "why": {"type": "string"}}},
+                    "description": "Ports that should be listened on, for a watchpoint on `listener`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},
             }}),
         types.Tool(name="end_order", description="End the standing order these hosts run: nothing is watched there "

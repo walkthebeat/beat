@@ -18,7 +18,7 @@ pub mod template;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Hit, Point, Trigger, Watchpoint};
+pub use order::{Departure, Engine, Listener, Measure, ModelSpec, Observation, Order, Hit, Point, Trigger, Watchpoint};
 
 use hourly::Hourly;
 use level::Level;

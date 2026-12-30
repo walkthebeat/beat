@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::order::{Hit, Measure, ModelSpec, Order};
+use crate::order::{Hit, Listener, Measure, ModelSpec, Order};
 
 /// A stream the sensor collects: its name, the fields a watchpoint may use, and whether its observations carry a
 /// number (a counter, sampled each interval) or are events.
@@ -13,14 +13,19 @@ pub struct Source {
     pub name: &'static str,
     pub fields: &'static [&'static str],
     pub numeric: bool,
+    /// For a source that says which state each of its keys is in: the states. Its watchpoints are measured by `state`.
+    pub states: &'static [&'static str],
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
-    /// Watchpoints in an order, log files it follows, and files it watches for changes.
+    /// Watchpoints in an order, log files it follows, files it watches for changes, and ports it watches.
     pub watchpoints: usize,
     pub logs: usize,
     pub files: usize,
+    pub listeners: usize,
+    /// How long a state may have to last before it is a hit, in seconds.
+    pub hold_s: u64,
     /// Keys one watchpoint may hold, and all of them together: what memory grows with.
     pub keys: usize,
     pub keys_total: usize,
@@ -44,6 +49,8 @@ impl Bounds {
         watchpoints: 32,
         logs: 8,
         files: 128,
+        listeners: 64,
+        hold_s: 86_400,
         keys: 1000,
         keys_total: 10_000,
         key_fields: 4,
@@ -80,6 +87,13 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
         return Err(if watched { "a watchpoint on `file` needs `files`: the paths to watch" }
                    else { "`files` needs a watchpoint on `file`: nothing would be said about them" }.into());
     }
+    within("the number of listeners", order.listeners.len() as u64, 0, b.listeners as u64)?;
+    check_listeners(&order.listeners, b)?;
+    let watched = order.watchpoints.iter().any(|w| w.source == "listener");
+    if watched == order.listeners.is_empty() {
+        return Err(if watched { "a watchpoint on `listener` needs `listeners`: the ports to watch" }
+                   else { "`listeners` needs a watchpoint on `listener`: nothing would be said about them" }.into());
+    }
     within("max_keys for all watchpoints together", (s.max_keys * order.watchpoints.len()) as u64, 1, b.keys_total as u64)?;
     let mut ids = HashSet::new();
     for wp in &order.watchpoints {
@@ -109,15 +123,26 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
                                if source.numeric { "`value` only" } else { "anything but `value`" }));
         }
         let t = &wp.trigger;
+        if source.states.is_empty() == (wp.measure == Measure::State) {
+            return bad(format!("source {:?} is measured by {}", wp.source,
+                               if source.states.is_empty() { "anything but `state`" } else { "`state` only" }));
+        }
+        if !source.states.is_empty() && source.fields.iter().any(|f| !wp.key.iter().any(|k| k == f)) {
+            return bad(format!("its key must be all of {:?}: a state is of one thing", source.fields));
+        }
+        if t.state.as_ref().is_some_and(|s| !source.states.contains(&s.as_str())) {
+            return bad(format!("source {:?} has no such state: it has {:?}", wp.source, source.states));
+        }
         let modelled = t.departure.is_some() || t.above.is_some() || t.below.is_some();
         let fits = match wp.measure {
-            Measure::FirstSeen => t.new && !t.always && !modelled,
-            Measure::Each => t.always && !t.new && !modelled,
-            _ => modelled && !t.new && !t.always,
+            Measure::FirstSeen => t.new && !t.always && !modelled && t.state.is_none(),
+            Measure::Each => t.always && !t.new && !modelled && t.state.is_none(),
+            Measure::State => t.state.is_some() && !t.new && !t.always && !modelled,
+            _ => modelled && !t.new && !t.always && t.state.is_none(),
         };
         if !fits {
-            return bad("its trigger does not fit its measure: `new` goes with first_seen, `always` with each, and \
-                        departure, above and below with count, value and ratio".into());
+            return bad("its trigger does not fit its measure: `new` goes with first_seen, `always` with each, \
+                        `state` with state, and departure, above and below with count, value and ratio".into());
         }
         if t.departure.as_ref().is_some_and(|d| !(d.k > 0.0 && d.floor >= 0.0)) {
             return bad("its departure needs k above 0 and a floor of 0 or more".into());
@@ -151,6 +176,30 @@ fn check_files(files: &[String]) -> Result<(), String> {
         }
         if !seen.insert(f) {
             return bad("named twice");
+        }
+    }
+    Ok(())
+}
+
+/// Whether each listener is a port that can be looked for, with a reason for its `hold_s`.
+fn check_listeners(listeners: &[Listener], b: &Bounds) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for l in listeners {
+        let bad = |why: String| Err(format!("listener {:?} of {:?}: {why}", l.at, l.unit));
+        if l.unit.is_empty() || l.unit.len() > 256 {
+            return bad("its unit must be 1 to 256 bytes long".into());
+        }
+        if l.at.len() > 64 || l.address().is_none() {
+            return bad("not ADDRESS:PORT, [ADDRESS]:PORT or *:PORT".into());
+        }
+        if l.hold_s > b.hold_s {
+            return bad(format!("hold_s is {}: at most {}", l.hold_s, b.hold_s));
+        }
+        if l.why.trim().is_empty() || l.why.len() > 500 {
+            return bad("`why` must say what hold_s was taken from, in 1 to 500 bytes".into());
+        }
+        if !seen.insert((&l.unit, &l.at)) {
+            return bad("named twice".into());
         }
     }
     Ok(())

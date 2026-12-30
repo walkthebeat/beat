@@ -120,3 +120,42 @@ fn each_interval_says_what_each_series_measured_and_what_was_expected() {
     let error = still.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "ERROR").unwrap();
     assert_eq!(error.since, Some(101 * 60 + 59), "and keeps saying it while it lasts");
 }
+
+#[test]
+fn a_state_hits_once_it_has_lasted_and_says_when_it_ends() {
+    let order: Order = serde_json::from_str(r#"{
+      "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
+      "listeners": [{"unit": "app.service", "at": "0.0.0.0:8000", "hold_s": 30, "why": "a restart takes 10 s"},
+                    {"unit": "db.service", "at": "*:5432", "hold_s": 0, "why": "it is never restarted"}],
+      "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": "closed"}}]
+    }"#).unwrap();
+    let mut e = Engine::new(order);
+    let app = |t, state| obs(t, "listener", &[("unit", "app.service"), ("at", "0.0.0.0:8000"), ("state", state)], None);
+    let db = |t, state| obs(t, "listener", &[("unit", "db.service"), ("at", "*:5432"), ("state", state)], None);
+    let said = |hits: Vec<Hit>| hits.into_iter().map(|h| {
+        assert_eq!((h.trigger.as_str(), h.watchpoint.as_str()), ("state", "ports"));
+        (h.key["unit"].clone(), h.t, h.change.unwrap(), h.by.unwrap())
+    }).collect::<Vec<_>>();
+    let hit = |unit: &str, t, change: &str, by| (format!("{unit}.service"), t, change.to_string(), by);
+
+    assert_eq!(said(e.observe(&app(0, "listening"))), []);
+    assert_eq!(e.due_at(), None);
+    // A restart: shorter than hold_s, so neither its start nor its end is said.
+    assert_eq!(said(e.observe(&app(100, "closed"))), []);
+    assert_eq!(e.due_at(), Some(130));
+    assert_eq!(said(e.due(129)), []);
+    assert_eq!(said(e.observe(&app(129, "listening"))), []);
+    assert_eq!((e.due_at(), said(e.due(500))), (None, vec![]));
+    // It stays closed. Learning does not hold it back, and an interval does not say it again.
+    assert_eq!(said(e.observe(&app(600, "closed"))), []);
+    assert_eq!(said(e.observe(&app(610, "closed"))), [], "the time counts from the first");
+    assert_eq!(said(e.due(630)), [hit("app", 630, "closed", 30.0)]);
+    assert_eq!((said(e.due(700)), said(e.interval(719)), e.due_at()), (vec![], vec![], None));
+    // Each port has a time of its own. With hold_s 0 it is said at once.
+    assert_eq!(said(e.observe(&db(720, "closed"))), [hit("db", 720, "closed", 0.0)]);
+    assert_eq!(said(e.observe(&db(725, "listening"))), [hit("db", 725, "back", 5.0)]);
+    assert_eq!(said(e.observe(&app(900, "listening"))), [hit("app", 900, "back", 300.0)]);
+    // Nobody asked in time: the state had lasted, so both are said.
+    assert_eq!(said(e.observe(&app(1000, "closed"))), []);
+    assert_eq!(said(e.observe(&app(1045, "listening"))), [hit("app", 1045, "closed", 45.0), hit("app", 1045, "back", 45.0)]);
+}

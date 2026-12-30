@@ -6,6 +6,7 @@
 //! of": where, when, by how much. Whether it matters is decided by dispatch, never here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +29,48 @@ pub struct Order {
     /// Files and directories to watch for changes: absolute paths. Each change is an observation of the source `file`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Ports that should be listened on. Whether each one is, is the state of the source `listener`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<Listener>,
     #[serde(default)]
     pub settings: OrderSettings,
     pub watchpoints: Vec<Watchpoint>,
+}
+
+impl Order {
+    /// How long the state of one key must last before it is a hit: what the order says for it.
+    fn hold_s(&self, source: &str, key: &BTreeMap<String, String>) -> u64 {
+        let is = |field: &str, value: &str| key.get(field).is_some_and(|v| v == value);
+        match source {
+            "listener" => self.listeners.iter().find(|l| is("unit", &l.unit) && is("at", &l.at)).map_or(0, |l| l.hold_s),
+            _ => 0,
+        }
+    }
+}
+
+/// A TCP port that a service should be listening on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    pub unit: String,
+    /// `ADDRESS:PORT` as the service is configured, `0.0.0.0:PORT` or `[::]:PORT` for every address of the host, or
+    /// `*:PORT` where any address will do.
+    pub at: String,
+    /// How long it must be closed before that is a hit: longer than an ordinary restart. There is no default, because
+    /// only who knows the service can say, and `why` says what they took it from.
+    pub hold_s: u64,
+    pub why: String,
+}
+
+impl Listener {
+    /// The address (None for any) and the port; None when `at` is not one.
+    pub fn address(&self) -> Option<(Option<IpAddr>, u16)> {
+        let (addr, port) = match self.at.strip_prefix("*:") {
+            Some(port) => (None, port.parse().ok()?),
+            None => self.at.parse::<std::net::SocketAddr>().map(|a| (Some(a.ip()), a.port())).ok()?,
+        };
+        (port != 0).then_some((addr, port))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +118,8 @@ pub enum Measure {
     FirstSeen,
     /// Every observation.
     Each,
+    /// What the key's `state` is, and for how long. An observation says the state it has from then on.
+    State,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -108,6 +150,10 @@ pub struct Trigger {
     pub above: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub below: Option<f64>,
+    /// With `state`: the state that is a hit once it has lasted as long as the order says for that key (`hold_s`). The
+    /// return from it is reported too, and only then: a shorter one says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,12 +199,14 @@ pub struct Hit {
     pub watchpoint: String,
     pub key: BTreeMap<String, String>,
     pub t: u64,
-    /// `new`, `always`, `departure`, `above`, `below`, `overflow` (more keys than the order allows), or `quota` (more
+    /// `new`, `always`, `departure`, `above`, `below`, `state`, `overflow` (more keys than the order allows), or `quota` (more
     /// hits than the sensor sends: `reached`, then `back` with how many were held).
     pub trigger: String,
-    /// For departure: `up`, `down`, `back`, `new_normal`; for above and below: `crossed`, `back`.
+    /// For departure: `up`, `down`, `back`, `new_normal`; for above and below: `crossed`, `back`;
+    /// for a state: its name, `back`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
+    /// How far from normal, in the measure's unit. For a state: how many seconds it has lasted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +261,9 @@ struct Key {
     who: Option<String>,
     above: bool,
     below: bool,
+    /// For a state: since when it is the one that the watchpoint names, and whether that was reported.
+    since: Option<u64>,
+    told: bool,
 }
 
 const OTHER: &str = "*other*";
@@ -239,7 +290,7 @@ impl Engine {
         }
         let start = *self.start.get_or_insert(obs.t);
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
-        let mut out = Vec::new();
+        let mut out = self.due(obs.t); // before a state ends, whether it had lasted long enough
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
             if wp.source != obs.source {
                 continue;
@@ -282,6 +333,15 @@ impl Engine {
                                 k.matched += n;
                             }
                         }
+                        Measure::State => {
+                            if obs.fields.get("state") == wp.trigger.state.as_ref() {
+                                k.since.get_or_insert(obs.t);
+                            } else if let Some(since) = k.since.take() {
+                                if std::mem::take(&mut k.told) {
+                                    out.push(state_hit(&self.order, wp, k, obs.t, since, "back"));
+                                }
+                            }
+                        }
                         Measure::FirstSeen => unreachable!(),
                     }
                     if who.is_some() {
@@ -290,6 +350,32 @@ impl Engine {
                 }
             }
         }
+        out.extend(self.due(obs.t));
+        out
+    }
+
+    /// When a state will next have lasted long enough: `due` then has a hit.
+    pub fn due_at(&self) -> Option<u64> {
+        self.order.watchpoints.iter().zip(&self.wires).filter(|(wp, _)| wp.measure == Measure::State)
+            .flat_map(|(wp, wire)| wire.keys.values().map(move |k| (wp, k)))
+            .filter(|(_, k)| !k.told)
+            .filter_map(|(wp, k)| Some(k.since? + self.order.hold_s(&wp.source, &k.fields)))
+            .min()
+    }
+
+    /// The states that have lasted long enough by `t`, each said once.
+    pub fn due(&mut self, t: u64) -> Vec<Hit> {
+        let mut out = Vec::new();
+        for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires).filter(|(wp, _)| wp.measure == Measure::State) {
+            for k in wire.keys.values_mut().filter(|k| !k.told) {
+                let Some(since) = k.since else { continue };
+                if t >= since + self.order.hold_s(&wp.source, &k.fields) {
+                    k.told = true;
+                    out.push(state_hit(&self.order, wp, k, t, since, wp.trigger.state.as_deref().unwrap_or("-")));
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.watchpoint, &a.key).cmp(&(&b.watchpoint, &b.key)));
         out
     }
 
@@ -320,7 +406,7 @@ impl Engine {
                         }
                         None
                     }
-                    Measure::FirstSeen => None,
+                    Measure::FirstSeen | Measure::State => None,
                 };
                 (k.count, k.sum, k.n, k.matched) = (0.0, 0.0, 0.0, 0.0);
                 let Some(x) = x else { continue };
@@ -419,6 +505,10 @@ fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, tr
         who: None,
         count: None,
     }
+}
+
+fn state_hit(order: &Order, wp: &Watchpoint, k: &Key, t: u64, since: u64, change: &str) -> Hit {
+    Hit { change: Some(change.into()), by: Some(t.saturating_sub(since) as f64), ..hit(order, wp, k.fields.clone(), t, "state") }
 }
 
 fn round(x: f64) -> f64 {

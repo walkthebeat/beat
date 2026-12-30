@@ -150,7 +150,7 @@ Five things hold for every watchpoint, whatever its order says:
 
 | It | Means | Held by |
 | --- | --- | --- |
-| **picks from closed sources** | log lines (the journal, and log files the order names), programs started, logins, services ending, out-of-memory kills, changes to the files the order names, CPU, memory, memory per service, disk traffic; and only the fields each source has | the sensor, before it runs (`norm/src/bounds.rs` `check`; `sensor/src/watch.rs` `SOURCES`) |
+| **picks from closed sources** | log lines (the journal, and log files the order names), programs started, logins, services ending, out-of-memory kills, changes to the files the order names, whether the ports it names are listened on, CPU, memory, memory per service, disk traffic; and only the fields each source has | the sensor, before it runs (`norm/src/bounds.rs` `check`; `sensor/src/watch.rs` `SOURCES`) |
 | **changes nothing** | it cannot write to the host (but for its own two series files, below), open a connection, or signal a process that is not its own user's | the kernel, through two systemd units (below) |
 | **has a fixed cost** | memory, CPU, and hits an hour have ceilings | systemd for memory and CPU, the sensor for the rest (below) |
 | **says little** | a hit says which watchpoint, when, which condition and by how much, and names the key: a program's path, a unit, a user, an address, a file. Never a program's arguments or a file's content. The shape of a log line leaves as a hash | the sensor (`egress`) |
@@ -164,7 +164,7 @@ faults needed.
 
 | What | At most |
 | --- | --- |
-| Watchpoints; log files; files watched for changes | 32; 8; 128 |
+| Watchpoints; log files; files watched for changes; ports | 32; 8; 128; 64 |
 | Keys (distinct programs, templates, ...) | 1000 a watchpoint, 10 000 an order |
 | A key's fields, and the length of each | 4, 256 bytes |
 | Interval | 10 s to an hour |
@@ -193,6 +193,10 @@ namespace of their own with no IP or packet sockets, and a file system that is e
   seconds. It never opens a file, so an order may name a secret one: a hit says that a key was replaced, and nothing about
   the key. The watcher is told the path the order named and one word. A user who can change a link on that path can make
   it lead to any file. That tells them nothing, as hits go to the order's owner.
+- **Ports that should be listened on** (`sensor/src/watch_listeners.rs`). `beat-sensor watch` looks for them, outside both
+  units, because the watcher has a network of its own. It reads the kernel's tables of TCP sockets every 5 seconds, as far
+  as the listening ones. It connects to nothing. The watcher is told the service and the port as the order named them, and
+  `listening` or `closed`.
 - **Series files.** The watcher writes each interval's value of every series, and what its model expected, to
   `/var/lib/beat-sensor/state/series/` (`a.jsonl`, `b.jsonl`: an hour each, so two hours at most), bound read-only into
   each question as `/run/beat-series`. It is the one

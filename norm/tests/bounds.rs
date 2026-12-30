@@ -5,9 +5,10 @@ use norm::{Hit, Order};
 
 const NOW: u64 = 1_800_000_000;
 const SOURCES: &[Source] = &[
-    Source { name: "log", fields: &["unit", "level"], numeric: false },
-    Source { name: "file", fields: &["path", "change"], numeric: false },
-    Source { name: "cpu", fields: &[], numeric: true },
+    Source { name: "log", fields: &["unit", "level"], numeric: false, states: &[] },
+    Source { name: "file", fields: &["path", "change"], numeric: false, states: &[] },
+    Source { name: "cpu", fields: &[], numeric: true, states: &[] },
+    Source { name: "listener", fields: &["unit", "at"], numeric: false, states: &["closed", "listening"] },
 ];
 
 /// A good order as JSON, with one piece of its text replaced.
@@ -104,4 +105,40 @@ fn a_flood_of_one_watchpoint_is_cut_off_and_counted() {
     assert_eq!(end.len(), 1);
     assert_eq!((end[0].watchpoint.as_str(), end[0].change.as_deref(), end[0].count), ("flood", Some("back"), Some(7)));
     assert_eq!(q.pass(vec![hit("flood", 3601)]).len(), 1, "a new hour");
+}
+
+#[test]
+fn listeners_are_ports_with_a_reason_for_their_time() {
+    let good = r#"{"version": 1, "owner": "ops", "expires": EXPIRES,
+        "listeners": [{"unit": "app.service", "at": "0.0.0.0:8000", "hold_s": 30, "why": "a restart takes 10 s"}],
+        "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": "closed"}}]}"#
+        .replace("EXPIRES", &(NOW + 60).to_string());
+    let verdict = |from: &str, to: &str| -> Result<(), String> {
+        assert!(good.contains(from), "{from} is in the order");
+        check(&serde_json::from_str(&good.replacen(from, to, 1)).map_err(|e| e.to_string())?, SOURCES, &Bounds::SENSOR, NOW)
+    };
+    for at in ["0.0.0.0:8000", "10.0.0.5:8000", "[::]:8000", "[::1]:8000", "*:8000"] {
+        assert_eq!(verdict("0.0.0.0:8000", at), Ok(()), "{at}");
+    }
+    let one = &good[good.find("[{").unwrap() + 1..good.find("}],").unwrap() + 1];
+    for (from, to, why) in [
+        ("0.0.0.0:8000", "8000", "ADDRESS:PORT"),
+        ("0.0.0.0:8000", "*:0", "ADDRESS:PORT"),
+        ("0.0.0.0:8000", "db-1:5432", "ADDRESS:PORT"),
+        (r#""hold_s": 30, "#, "", "hold_s"),
+        (r#""hold_s": 30"#, r#""hold_s": 90000"#, "at most"),
+        (r#", "why": "a restart takes 10 s""#, "", "why"),
+        ("a restart takes 10 s", " ", "`why`"),
+        ("app.service", "", "unit"),
+        (one, &format!("{one}, {one}"), "twice"),
+        (one, "", "needs `listeners`"),
+        (r#"["unit", "at"]"#, r#"["unit"]"#, "all of"),
+        (r#"{"state": "closed"}"#, r#"{"state": "gone"}"#, "no such state"),
+        (r#"{"state": "closed"}"#, r#"{"always": true}"#, "does not fit"),
+        (r#""measure": "state""#, r#""measure": "each""#, "`state` only"),
+        (r#""source": "listener""#, r#""source": "file""#, "needs `files`"),
+    ] {
+        let e = verdict(from, to).expect_err(to);
+        assert!(e.contains(why), "{to}: {e}");
+    }
 }
