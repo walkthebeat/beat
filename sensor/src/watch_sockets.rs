@@ -1,0 +1,721 @@
+//! The sources `listener` and `connection`: the ports that an order says should be listened on, and what it says its
+//! services connect to.
+//!
+//! sockwatch sees them (sensor/bpf): programs in the kernel that follow each send, segment and change of state on the ports an
+//! order names. They open no connection, change nothing, and read no byte of what a connection carries. sockwatch runs in a
+//! unit of its own (watch_unit.rs) and writes a line each second. `beat-sensor watch` reads it here, outside the sandboxes,
+//! because it knows the host's units. What goes to the watcher is the name the order gave, a state from a closed list,
+//! since when, and addresses at the other end.
+//!
+//! What can be wrong, and where each points:
+//!   closed         nothing listens on the port
+//!   full           as many connections wait to be accepted as may, and a client was turned away
+//!   failing        attempts to connect fail, or connections are cut while an answer is to come
+//!   lost           what is sent is not acknowledged, and is sent again: the way there, or the other host
+//!   not-reading    the other end takes no more: its program is too slow, or stuck
+//!   silent         everything we sent arrived, and no answer came: the program at the other end
+//!   not-answering  a client asked, and our service has sent nothing since
+//!   quiet          nothing came for longer than the protocol ever leaves between two messages
+//!   absent         fewer connections are open than there always should be
+//! None is wrong by itself. Which of them say something of a connection, and how long is too long, is the order's to say
+//! (`checks`). It is judged here, because a wait is over or not by what sockwatch says, and no later clock can tell.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+
+use norm::state::FINE;
+use norm::{address, Check, Checks, Order};
+use serde::Deserialize;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const LISTENER: &[&str] = &["closed", "full", "lost", "not-reading", "not-answering", "quiet", "absent"];
+pub const CONNECTION: &[&str] = &["failing", "lost", "not-reading", "silent", "quiet", "absent"];
+/// Those of single connections, which sockwatch times.
+const STUCK: &[&str] = &["lost", "not-reading", "silent", "not-answering", "quiet"];
+/// Addresses at the other end that are named.
+const PEERS: usize = 5;
+
+/// A line of sockwatch.
+#[derive(Deserialize)]
+pub struct Seen {
+    stuck: Vec<Stuck>,
+    tried: Vec<Tried>,
+    listening: Vec<Listening>,
+    open: Vec<Open>,
+}
+
+/// A connection that is stuck, or was since the last line. `way` is `to` the port, or `from` it: then the port is ours.
+#[derive(Deserialize)]
+struct Stuck {
+    way: String,
+    port: u16,
+    local: IpAddr,
+    remote: IpAddr,
+    state: String,
+    ms: u64,
+    cgroup: u64,
+}
+
+/// Attempts to connect that ended since the last line, all in the same way: `reached`, or how they failed. `cut` were
+/// reached before.
+#[derive(Deserialize)]
+struct Tried {
+    port: u16,
+    remote: IpAddr,
+    how: String,
+    n: u64,
+    cgroup: u64,
+}
+
+/// How many connections are open, to `at` or from it.
+#[derive(Deserialize)]
+struct Open {
+    way: String,
+    port: u16,
+    at: IpAddr,
+    n: u64,
+    cgroup: u64,
+}
+
+#[derive(Deserialize)]
+struct Listening {
+    on: IpAddr,
+    port: u16,
+    v6only: bool,
+    full: bool,
+}
+
+/// What sockwatch is to look at. A wait under a second is every busy server's, so a shorter `hold_s` is a second.
+pub fn arguments(order: &Order) -> Vec<String> {
+    let port = |a: &String| address(a).map_or(0, |(_, port)| port);
+    let conns = |way: &str, port: u16, checks: &Checks| {
+        let ms = checks.iter().filter(|(s, _)| STUCK.contains(&s.as_str())).map(|(_, c)| c.hold_s.max(1) * 1000).min().unwrap_or(86_400_000);
+        let also = |state: &str, word: &'static str| if checks.contains_key(state) { word } else { "" };
+        format!("{way}:{port}:{ms}{}{}", also("quiet", ":quiet"), also("absent", ":open"))
+    };
+    let mut args = BTreeSet::new();
+    for l in &order.listeners {
+        args.insert(format!("listen:{}", port(&l.at)));
+        // A busy port's clients are followed only if somebody asks.
+        if l.checks.keys().any(|s| s == "absent" || STUCK.contains(&s.as_str())) {
+            args.insert(conns("from", port(&l.at), &l.checks));
+        }
+    }
+    for c in &order.connections {
+        args.extend(c.at.iter().map(|a| conns("to", port(a), &c.checks)));
+    }
+    args.into_iter().collect()
+}
+
+type Want = (Option<IpAddr>, u16);
+
+/// Whether what listens on `s` takes what comes to `want`.
+fn takes(want: Want, s: &Listening) -> bool {
+    let (on, port) = (s.on, s.port);
+    let every = on == IpAddr::from(Ipv6Addr::UNSPECIFIED);
+    port == want.1 && match want.0 {
+        None => true,
+        Some(ip @ IpAddr::V4(_)) => on == ip || on == IpAddr::from(Ipv4Addr::UNSPECIFIED) || every && !s.v6only,
+        Some(ip) => on == ip || every,
+    }
+}
+
+/// Whether an address is one of `want`: an address of its own, or any.
+fn at(want: Want, (ip, port): (IpAddr, u16)) -> bool {
+    port == want.1 && want.0.is_none_or(|w| w == ip || w.is_unspecified())
+}
+
+/// Which unit a cgroup belongs to. A cgroup's id is its directory's inode.
+struct Units {
+    root: &'static Path,
+    paths: HashMap<u64, String>,
+}
+
+impl Units {
+    /// Whether a socket was made in `unit`. True where nothing can tell: cgroups of version 1.
+    fn made(&mut self, unit: &str, id: u64) -> bool {
+        if !self.root.join("cgroup.controllers").exists() {
+            return true;
+        }
+        if !self.paths.contains_key(&id) {
+            self.paths.clear(); // and with it those that are gone
+            walk(self.root, self.root, &mut self.paths);
+            self.paths.entry(id).or_insert_with(|| "?".into());
+        }
+        match (unit, self.paths[&id].as_str()) {
+            ("kernel", path) => path.is_empty(),
+            (unit, path) => path.split('/').any(|p| p == unit),
+        }
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut HashMap<u64, String>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = std::fs::metadata(dir) {
+        out.insert(m.ino(), dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().into_owned());
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            walk(root, &e.path(), out);
+        }
+    }
+}
+
+/// One line of the order: a port, or what a service connects to.
+struct Watched {
+    source: &'static str,
+    unit: String,
+    name: String,
+    at: Vec<Want>,
+    checks: Checks,
+    /// Since when the port, or the connections together, are in a state.
+    since: BTreeMap<&'static str, u64>,
+    tries: Tries,
+    /// What was wrong at the last look. None before the first.
+    said: Option<BTreeSet<&'static str>>,
+}
+
+/// Something that has lasted as long as the order says.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Wrong {
+    state: &'static str,
+    since: u64,
+    /// Of connections: at which ends, and how many. Of attempts, how many failed, how most did, and what share.
+    peers: String,
+    count: Option<u64>,
+    outcome: Option<String>,
+    share: Option<f64>,
+}
+
+impl Watched {
+    /// A state that the port or all connections together are in, or not: since when, if that is long enough.
+    fn lasts(&mut self, state: &'static str, is: impl FnOnce(&Check) -> bool, t: u64) -> Option<Wrong> {
+        let check = self.checks.get(state)?;
+        if !is(check) {
+            self.since.remove(state);
+            return None;
+        }
+        let since = *self.since.entry(state).or_insert(t);
+        (t >= since + check.hold_s).then(|| Wrong { state, since, ..Wrong::default() })
+    }
+}
+
+/// How the attempts to connect went.
+#[derive(Default)]
+struct Tries {
+    /// The first and the last that failed since one succeeded, how many did, how most of the last did, and where.
+    failed: Option<(u64, u64, u64)>,
+    how: String,
+    peers: BTreeSet<IpAddr>,
+    /// With a share: (when, all, failed) for each look with any, in the last half of `hold_s`. An outage shorter than the
+    /// other half is then never long enough. And since when the share is too high.
+    window: VecDeque<(u64, u64, u64)>,
+    high: Option<(u64, u64)>,
+}
+
+/// Failures it takes to speak of a share: one of one is no share.
+const A_FEW: u64 = 3;
+
+impl Tries {
+    fn look(&mut self, tried: &[&Tried], check: &Check, t: u64) -> Option<Wrong> {
+        let sum = |of: &dyn Fn(&str) -> bool| tried.iter().filter(|a| of(&a.how)).map(|a| a.n).sum::<u64>();
+        let (reached, bad) = (sum(&|h| h == "reached"), sum(&|h| h != "reached"));
+        // One that was cut was reached first.
+        let (good, all) = (reached.saturating_sub(sum(&|h| h == "cut")), (reached + sum(&|h| h != "reached" && h != "cut")).max(bad));
+        if bad > 0 {
+            if self.failed.is_none() && self.high.is_none() {
+                self.peers.clear();
+            }
+            self.how = tried.iter().filter(|a| a.how != "reached").max_by_key(|a| a.n).map_or(String::new(), |a| a.how.clone());
+            self.peers.extend(tried.iter().filter(|a| a.how != "reached").map(|a| a.remote));
+        }
+        let wrong = |since, count, share| Wrong { state: "failing", since, peers: names(&self.peers), count: Some(count), outcome: Some(self.how.clone()), share };
+        let Some(share) = check.share else {
+            if good > 0 {
+                self.failed = None;
+            } else if bad > 0 {
+                let (first, _, n) = self.failed.unwrap_or((t, t, 0));
+                self.failed = Some((first, t, n + bad));
+            }
+            // Nothing tried since is no news: it still fails, and only another failure can say that it lasts.
+            return self.failed.filter(|(first, last, _)| last - first >= check.hold_s).map(|(first, _, n)| wrong(first, n, None));
+        };
+        if good + bad > 0 {
+            self.window.push_back((t, all, bad));
+        }
+        while self.window.front().is_some_and(|(at, ..)| at + check.hold_s / 2 <= t) {
+            self.window.pop_front();
+        }
+        let (all, bad) = self.window.iter().fold((0, 0), |(a, b), (_, all, bad)| (a + all, b + bad));
+        if let Some((last, ..)) = self.window.back() {
+            let is = bad as f64 / all.max(1) as f64;
+            self.high = (bad >= A_FEW && is >= share).then(|| (self.high.map_or(t, |(since, _)| since), *last));
+            return self.high.filter(|(since, last)| last - since >= check.hold_s).map(|(since, _)| wrong(since, bad, Some((is * 100.0).round() / 100.0)));
+        }
+        self.high.filter(|(since, last)| last - since >= check.hold_s).map(|(since, _)| wrong(since, 0, None))
+    }
+}
+
+pub struct Looker {
+    watched: Vec<Watched>,
+    units: Units,
+}
+
+impl Looker {
+    pub fn new(order: &Order) -> Looker {
+        let wants = |at: &[String]| at.iter().filter_map(|a| address(a)).collect::<Vec<_>>();
+        let watched = |source, unit: &String, name: &String, at: &[String], checks: &Checks| Watched {
+            source, unit: unit.clone(), name: name.clone(), at: wants(at), checks: checks.clone(), since: BTreeMap::new(), tries: Tries::default(), said: None };
+        let listeners = order.listeners.iter().map(|l| watched("listener", &l.unit, &l.at, std::slice::from_ref(&l.at), &l.checks));
+        let connections = order.connections.iter().map(|c| watched("connection", &c.unit, &c.to, &c.at, &c.checks));
+        Looker {
+            watched: listeners.chain(connections).collect(),
+            units: Units { root: Path::new("/sys/fs/cgroup"), paths: HashMap::new() },
+        }
+    }
+
+    /// The lines there are to say at `t`: what is wrong that was not at the last look, and `fine` once nothing is, and at first.
+    pub fn look(&mut self, seen: &Seen, t: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in &mut self.watched {
+            let units = &mut self.units;
+            let mut wrong = Vec::new();
+            let listens = w.source == "listener";
+            let mut ours = |way: &str, end: IpAddr, port: u16, cgroup: u64| {
+                way == (if listens { "from" } else { "to" }) && w.at.iter().any(|a| at(*a, (end, port))) && (listens || units.made(&w.unit, cgroup))
+            };
+            for state in STUCK {
+                let Some(check) = w.checks.get(*state) else { continue };
+                let long: Vec<_> = seen.stuck.iter().filter(|s| s.state == *state && s.ms >= check.hold_s * 1000
+                    && ours(&s.way, if listens { s.local } else { s.remote }, s.port, s.cgroup)).collect();
+                if let Some(ms) = long.iter().map(|s| s.ms).max() {
+                    wrong.push(Wrong { state, since: t.saturating_sub(ms / 1000), peers: names(&long.iter().map(|s| s.remote).collect()),
+                                       count: Some(long.len() as u64), ..Wrong::default() });
+                }
+            }
+            if let Some(check) = w.checks.get("failing") {
+                let tried: Vec<_> = seen.tried.iter().filter(|a| ours("to", a.remote, a.port, a.cgroup)).collect();
+                wrong.extend(w.tries.look(&tried, check, t));
+            }
+            if w.checks.contains_key("absent") {
+                let open = seen.open.iter().filter(|o| ours(&o.way, o.at, o.port, o.cgroup)).map(|o| o.n).sum::<u64>();
+                wrong.extend(w.lasts("absent", |c| open < c.least.unwrap_or(1), t).map(|w| Wrong { count: Some(open), ..w }));
+            }
+            if listens {
+                let on: Vec<_> = seen.listening.iter().filter(|s| takes(w.at[0], s)).collect();
+                wrong.extend(w.lasts("closed", |_| on.is_empty(), t));
+                wrong.extend(w.lasts("full", |_| on.iter().any(|s| s.full), t));
+            }
+            let states: BTreeSet<_> = wrong.iter().map(|w| w.state).collect();
+            let was = w.said.replace(states.clone());
+            if states.is_empty() && was.as_ref().is_none_or(|was| !was.is_empty()) {
+                out.push(serde_json::json!({"source": w.source, "unit": w.unit, "name": w.name, "state": FINE}).to_string());
+            }
+            for x in wrong.iter().filter(|x| !was.as_ref().is_some_and(|was| was.contains(x.state))) {
+                out.push(serde_json::json!({"source": w.source, "unit": w.unit, "name": w.name, "state": x.state, "since": x.since,
+                                            "peers": x.peers, "count": x.count, "outcome": x.outcome, "share": x.share}).to_string());
+            }
+        }
+        out
+    }
+}
+
+/// The first few addresses, and how many more.
+fn names(of: &BTreeSet<IpAddr>) -> String {
+    let mut names = of.iter().take(PEERS).map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
+    if of.len() > PEERS {
+        names += &format!(" and {} more", of.len() - PEERS);
+    }
+    names
+}
+
+/// Reads sockwatch's lines, and writes what there is to say. A line that is not one ends it, and with it the watcher: closed
+/// is not the same as not seen.
+pub async fn watch(order: Order, from: impl AsyncBufRead + Unpin, mut to: impl AsyncWrite + Unpin) -> std::io::Result<()> {
+    let mut looker = Looker::new(&order);
+    let mut lines = from.lines();
+    while let Some(line) = lines.next_line().await? {
+        let seen = serde_json::from_str(&line).inspect_err(|e| eprintln!("watch: a line of sockwatch: {e}"))?;
+        for line in looker.look(&seen, crate::unix_now() as u64) {
+            to.write_all(format!("{line}\n").as_bytes()).await?;
+        }
+        to.flush().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[test]
+    fn a_port_is_open_only_where_it_was_asked_for() {
+        for (want, socket, is) in [
+            ("0.0.0.0:8000", "0.0.0.0", true), ("0.0.0.0:8000", "::", true), ("10.0.0.5:8000", "0.0.0.0", true),
+            ("10.0.0.5:8000", "10.0.0.5", true), ("*:8000", "127.0.0.1", true), ("[::]:8000", "::", true),
+            // Listening on this host alone, where others should reach it: a common mistake in a configuration.
+            ("0.0.0.0:8000", "127.0.0.1", false), ("10.0.0.5:8000", "127.0.0.1", false),
+            ("[::]:8000", "0.0.0.0", false), ("*:8001", "0.0.0.0", false),
+        ] {
+            let mut s = Listening { on: socket.parse().unwrap(), port: 8000, v6only: false, full: false };
+            assert_eq!(takes(address(want).unwrap(), &s), is, "{want} with a socket on {socket}");
+            s.v6only = true;
+            assert_eq!(takes(address(want).unwrap(), &s), is && (socket != "::" || want == "[::]:8000"), "{want}, IPv6 only");
+        }
+    }
+
+    fn order(json: serde_json::Value) -> Order {
+        let mut o = serde_json::json!({"version": 1, "watchpoints": []});
+        o.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+        serde_json::from_value(o).unwrap()
+    }
+
+    /// (name, state, since, peers, count) of each line.
+    fn said(lines: Vec<String>) -> Vec<(String, String, u64, String, u64)> {
+        lines.iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).map(|l| {
+            let f = |k: &str| l[k].as_str().unwrap_or("").to_string();
+            (f("name"), f("state"), l["since"].as_u64().unwrap_or(0), f("peers"), l["count"].as_u64().unwrap_or(0))
+        }).collect()
+    }
+
+    fn says(name: &str, state: &str, since: u64, peers: &str, count: u64) -> (String, String, u64, String, u64) {
+        (name.into(), state.into(), since, peers.into(), count)
+    }
+
+    fn seen(json: serde_json::Value) -> Seen {
+        let mut s = serde_json::json!({"stuck": [], "tried": [], "listening": [], "open": []});
+        s.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+        serde_json::from_value(s).unwrap()
+    }
+
+    /// Checks by state: `hold_s`, with what else it needs.
+    fn checks(of: serde_json::Value) -> serde_json::Value {
+        of.as_object().unwrap().iter().map(|(state, c)| {
+            let mut c = if c.is_object() { c.clone() } else { serde_json::json!({"hold_s": c}) };
+            c["why"] = "x".into();
+            (state.clone(), c)
+        }).collect::<serde_json::Map<_, _>>().into()
+    }
+
+    #[test]
+    fn a_port_is_judged_by_its_own_checks() {
+        let port = |at: &str, of| serde_json::json!({"unit": "app.service", "at": at, "checks": checks(of)});
+        let mut looker = Looker::new(&order(serde_json::json!({"listeners": [
+            port("0.0.0.0:8000", serde_json::json!({"closed": 5, "full": 0})), port("127.0.0.1:1", serde_json::json!({"closed": 0}))]})));
+        let on = |full: bool| seen(serde_json::json!({"listening": [{"on": "::", "port": 8000, "v6only": false, "full": full}]}));
+        let none = || seen(serde_json::json!({}));
+        assert_eq!(said(looker.look(&on(false), 1)), [says("0.0.0.0:8000", "fine", 0, "", 0), says("127.0.0.1:1", "closed", 1, "", 0)], "never opened is closed");
+        assert_eq!(looker.look(&on(false), 2), Vec::<String>::new());
+        assert_eq!(said(looker.look(&on(true), 3)), [says("0.0.0.0:8000", "full", 3, "", 0)]);
+        assert_eq!(said(looker.look(&none(), 4)), [says("0.0.0.0:8000", "fine", 0, "", 0)], "closed, and not for long");
+        assert_eq!(looker.look(&none(), 8), Vec::<String>::new());
+        assert_eq!(said(looker.look(&none(), 9)), [says("0.0.0.0:8000", "closed", 4, "", 0)]);
+        assert_eq!(said(looker.look(&on(false), 10)), [says("0.0.0.0:8000", "fine", 0, "", 0)]);
+    }
+
+    #[test]
+    fn a_connection_is_judged_by_its_own_checks() {
+        let stuck = |way: &str, state: &str, remote: &str, ms: u64| serde_json::json!({"way": way, "port": 5432, "local": "10.0.0.1", "remote": remote,
+                                                                                       "state": state, "ms": ms, "cgroup": 0});
+        let conn = |to: &str, of| serde_json::json!({"unit": "kernel", "to": to, "at": ["*:5432"], "checks": checks(of)});
+        let o = order(serde_json::json!({
+            "connections": [conn("db", serde_json::json!({"silent": 9, "lost": 3})), conn("logs", serde_json::json!({"lost": 60, "quiet": 90, "absent": {"hold_s": 2, "least": 2}}))],
+            "listeners": [{"unit": "pg", "at": "10.0.0.1:5432", "checks": checks(serde_json::json!({"not-answering": 30}))},
+                          {"unit": "web", "at": "*:80", "checks": checks(serde_json::json!({"closed": 30}))}]}));
+        assert_eq!(arguments(&o), ["from:5432:30000", "listen:5432", "listen:80", "to:5432:3000", "to:5432:60000:quiet:open"]);
+        let mut looker = Looker::new(&o);
+        // Any cgroup will do, as on a host where nothing can tell.
+        looker.units.root = Path::new("/nonexistent");
+        let mut look = |t, s: serde_json::Value, open: u64| -> Vec<_> {
+            let open = serde_json::json!([{"way": "to", "port": 5432, "at": "10.0.0.2", "n": open, "cgroup": 0}]);
+            said(looker.look(&seen(serde_json::json!({"stuck": s, "open": open})), t)).into_iter().filter(|s| s.0 != "*:80").collect()
+        };
+        assert_eq!(look(100, serde_json::json!([]), 2).len(), 3, "each at first");
+        assert_eq!(look(101, serde_json::json!([stuck("to", "silent", "10.0.0.2", 8900), stuck("to", "lost", "10.0.0.2", 2900)]), 2), []);
+        // Two things at once, each with a time of its own. The worst does not hide the other.
+        assert_eq!(look(110, serde_json::json!([stuck("to", "silent", "10.0.0.3", 9000), stuck("to", "silent", "10.0.0.2", 12000), stuck("to", "lost", "10.0.0.2", 4000)]), 2),
+                   [says("db", "lost", 106, "10.0.0.2", 1), says("db", "silent", 98, "10.0.0.2, 10.0.0.3", 2)]);
+        assert_eq!(look(111, serde_json::json!([stuck("to", "silent", "10.0.0.3", 10000)]), 2), [], "still wrong");
+        assert_eq!(look(112, serde_json::json!([stuck("from", "not-answering", "10.0.0.9", 30000)]), 1),
+                   [says("10.0.0.1:5432", "not-answering", 82, "10.0.0.9", 1), says("db", "fine", 0, "", 0)]);
+        assert_eq!(look(114, serde_json::json!([]), 1), [says("10.0.0.1:5432", "fine", 0, "", 0), says("logs", "absent", 112, "", 1)]);
+        assert_eq!(names(&(1..9).map(|n| IpAddr::from([10, 0, 0, n])).collect()), "10.0.0.1, 10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5 and 3 more");
+    }
+
+    /// When `failing` is said of attempts, (second, how, how many), and what of it: (since, count, how, share). And when it is over.
+    fn failing(check: serde_json::Value, tried: &[(u64, &str, u64)], end: u64) -> Vec<(u64, Option<(u64, u64, String, Option<f64>)>)> {
+        let check: Check = serde_json::from_value(checks(serde_json::json!({"failing": check}))["failing"].clone()).unwrap();
+        let (mut tries, mut was, mut out) = (Tries::default(), false, Vec::new());
+        for t in 0..end {
+            let now: Vec<_> = tried.iter().filter(|(at, ..)| *at == t).map(|(_, how, n)| Tried {
+                port: 1, remote: IpAddr::from([10, 0, 0, 1]), how: how.to_string(), n: *n, cgroup: 0 }).collect();
+            let wrong = tries.look(&now.iter().collect::<Vec<_>>(), &check, t);
+            if wrong.is_some() != was {
+                was = wrong.is_some();
+                out.push((t, wrong.map(|w| (w.since, w.count.unwrap(), w.outcome.unwrap(), w.share))));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attempts_fail_for_as_long_as_none_succeeds() {
+        let said = |since, n, how: &str| Some((since, n, how.to_string(), None));
+        let every = |from: u64, to: u64, how: &'static str| (from..to).map(move |t| (t, how, 1));
+        let restart: Vec<_> = every(0, 100, "reached").chain(every(100, 108, "refused")).chain(every(108, 200, "reached")).collect();
+        assert_eq!(failing(30.into(), &restart, 200), []);
+        let down: Vec<_> = every(100, 160, "refused").chain([(170, "reached", 1)]).collect();
+        assert_eq!(failing(30.into(), &down, 200), [(130, said(100, 31, "refused")), (170, None)]);
+        // A nightly job has one attempt. It failed until one succeeds; but one alone says nothing about 30 s.
+        assert_eq!(failing(0.into(), &[(5, "timeout", 1), (90, "reached", 1)], 100), [(5, said(5, 1, "timeout")), (90, None)]);
+        assert_eq!(failing(30.into(), &[(5, "timeout", 1)], 100), []);
+        // Every connection is reached, and cut before it answers.
+        let cut: Vec<_> = every(0, 60, "reached").chain(every(0, 60, "cut")).collect();
+        assert_eq!(failing(30.into(), &cut, 60), [(30, said(0, 31, "cut"))]);
+    }
+
+    #[test]
+    fn one_of_four_fails_by_its_share() {
+        let check = || serde_json::json!({"hold_s": 60, "share": 0.1});
+        let one_of_4: Vec<_> = (100..400).flat_map(|t| [(t, "reached", 3), (t, "refused", 1)]).chain((400..500).map(|t| (t, "reached", 4))).collect();
+        let said = failing(check(), &one_of_4, 500);
+        assert_eq!(said[0], (162, Some((102, 30, "refused".into(), Some(0.25)))));
+        assert!(said.len() == 2 && (410..430).contains(&said[1].0), "over when the share is low again: {said:?}");
+        assert_eq!(failing(60.into(), &one_of_4, 500), [], "a success always follows, so without a share it is missed");
+        // A restart of all of them, and a few that fail now and then.
+        let restart: Vec<_> = (0..100).map(|t| (t, "reached", 4)).chain((100..125).map(|t| (t, "refused", 4))).chain((125..300).map(|t| (t, "reached", 4))).collect();
+        assert_eq!(failing(check(), &restart, 300), []);
+        let few: Vec<_> = (0..600).flat_map(|t| [(t, "reached", 4), (t, "cut", (t % 10 == 0) as u64)]).collect();
+        assert_eq!(failing(check(), &few, 600), []);
+        assert_eq!(failing(check(), &[(5, "refused", 1), (100, "refused", 1)], 300), [], "one of one is no share");
+    }
+
+    const SERVER: &str = r#"
+import socket, threading, time
+def serve(port, talk, backlog=64):
+    s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("0.0.0.0", port)); s.listen(backlog)
+    def loop():
+        while talk:
+            c = s.accept()[0]; c.setsockopt(6, 1, 1); threading.Thread(target=talk, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start(); return s
+def answers(c):
+    for l in c.makefile("rb", 0):
+        if l == b"large\n": c.sendall(b"y" * 4000 + b"\n")
+        elif l == b"slow\n": time.sleep(1.5); c.sendall(b"ok\n")
+        elif l != b"hang\n": c.sendall(b"ok\n")
+def cuts(c):
+    c.recv(9)
+    if time.time() % 1 < .5: c.setsockopt(1, 13, bytes([1,0,0,0,0,0,0,0]))
+    c.close()
+def resets(c): c.recv(9); c.sendall(b"ok\n"); time.sleep(.1); c.setsockopt(1, 13, bytes([1,0,0,0,0,0,0,0])); c.close()
+def beats(n):
+    def talk(c):
+        for _ in range(n): c.sendall(b"beat"); time.sleep(.5)
+        time.sleep(99)
+    return talk
+def takes(c):
+    while c.recv(1 << 20): pass
+more = [serve(p, t) for p, t in [(7014, answers), (7015, cuts), (7016, resets), (7017, beats(3)), (7018, beats(99)), (7019, answers), (7020, answers), (7021, takes), (7022, answers), (7023, answers)]]
+keep = [serve(7001, answers), serve(7002, answers), serve(7003, lambda c: time.sleep(99)), serve(7004, None, 2), serve(7005, answers), serve(7006, answers)]
+closes = serve(7009, None); 
+six = socket.create_server(("fd99::2:2", 7024), family=socket.AF_INET6); more.append(serve(7025, answers))
+def quiet_six():
+    while True: more.append(six.accept())
+threading.Thread(target=quiet_six, daemon=True).start()
+time.sleep(6); closes.close()
+time.sleep(99)"#;
+    const CLIENT: &str = r#"
+import socket, threading, time
+def to(port):
+    c = socket.create_connection(("10.99.2.2", port), 3); c.setsockopt(6, 1, 1); keep.append(c); return c
+def ask(c, *what):
+    f = c.makefile("rwb", 0)
+    for w in what[:-1]: f.write(w); f.readline()
+    f.write(what[-1])
+    if what[-1] in (b"q\n", b"slow\n"): f.readline()
+keep = []
+ask(to(7001), b"q\n", b"q\n", b"hang\n")
+ask(to(7001), b"q\n", b"q\n")
+c = to(7023); ask(c, b"q\n", b"q\n"); time.sleep(.1); ask(c, b"hang\n")
+ask(to(7002), b"q\n", b"large\n")
+c = to(7003); c.setblocking(False)
+try:
+    while True: c.send(b"z" * 65536)
+except BlockingIOError: pass
+for _ in range(3): to(7004)
+def one_more():
+    try: to(7004)
+    except OSError: pass
+threading.Thread(target=one_more, daemon=True).start()
+ask(to(7006), b"q\n", b"slow\n")
+def forever(what, every=.2):
+    def loop():
+        while True:
+            try: what()
+            except OSError: pass
+            time.sleep(every)
+    threading.Thread(target=loop, daemon=True).start()
+def once(port, ip="10.99.2.2", say=b"q\n", own=None):
+    s = socket.socket(); s.settimeout(1)
+    if own: s.setsockopt(1, 2, 1); s.bind(("0.0.0.0", own))
+    s.connect((ip, port)); s.sendall(say); s.recv(9); return s
+turn = iter(range(10**9))
+forever(lambda: once(7010))
+forever(lambda: once(7011))
+# With no time of its own: on a link without delay, the router's word comes inside connect(), and only the next try fails by it.
+forever(lambda: socket.create_connection(("10.99.3.1", 7013)))
+forever(lambda: once(7014, "10.99.2.%d" % (2 + next(turn) % 4)), .05)
+forever(lambda: once(7015))
+forever(lambda: (once(7016), time.sleep(.2)))
+threading.Thread(target=lambda: socket.create_connection(("10.99.2.2", 7012)), daemon=True).start()
+# IPv6, and an IPv6 socket to an IPv4 address, as Java makes them all.
+for to_, port in (("fd99::2:2", 7024), ("::ffff:10.99.2.2", 7025)):
+    v6 = socket.socket(socket.AF_INET6); v6.connect((to_, port)); v6.sendall(b"hang\n"); keep.append(v6)
+for p in (7017, 7018, 7019, 7020): to(p)
+large = to(7021); forever(lambda: large.sendall(b"z" * 100000), .5)
+keep.append(once(7022, own=50000)); forever(lambda: once(7022, own=50000))
+busy = to(7005)
+while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
+
+    /// Every state on a real network: a client, a server and a router that drops packets over 1400 bytes, as a firewall may.
+    /// As root, with sockwatch (nix build .#libbpf-tools):
+    /// sudo BEAT_TEST_SOCKWATCH=.../bin/sockwatch <the test binary> stuck_connections --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn stuck_connections() {
+        let id = std::process::id() % 100_000;
+        let [c, r, s] = ["c", "r", "s"].map(|n| format!("beat-{n}-{id}"));
+        struct Networks(Vec<String>, Vec<std::process::Child>);
+        impl Drop for Networks {
+            fn drop(&mut self) {
+                self.1.iter_mut().for_each(|p| { let _ = (p.kill(), p.wait()); });
+                self.0.iter().for_each(|n| { let _ = Command::new("ip").args(["netns", "del", n]).status(); });
+            }
+        }
+        let sh = |line: String| assert!(Command::new("sh").args(["-ec", &line]).status().unwrap().success(), "{line}");
+        let mut up = Networks(vec![c.clone(), r.clone(), s.clone()], Vec::new());
+        sh(format!("
+            for n in {c} {r} {s}; do ip netns add $n; ip -n $n link set lo up; done
+            ip link add e0 netns {c} type veth peer name e1 netns {r}; ip link add e0 netns {s} type veth peer name e2 netns {r}
+            ip -n {c} addr add 10.99.1.2/24 dev e0; ip -n {r} addr add 10.99.1.1/24 dev e1
+            ip -n {s} addr add 10.99.2.2/24 dev e0; ip -n {r} addr add 10.99.2.1/24 dev e2
+            ip -n {c} link set e0 up; ip -n {s} link set e0 up; ip -n {r} link set e1 up; ip -n {r} link set e2 up
+            ip -n {c} route add default via 10.99.1.1; ip -n {s} route add default via 10.99.2.1
+            ip -n {c} addr add fd99::1:2/112 dev e0 nodad; ip -n {r} addr add fd99::1:1/112 dev e1 nodad; ip -n {c} route add default via fd99::1:1
+            ip -n {s} addr add fd99::2:2/112 dev e0 nodad; ip -n {r} addr add fd99::2:1/112 dev e2 nodad; ip -n {s} route add default via fd99::2:1
+            ip netns exec {r} sysctl -qw net.ipv6.conf.all.forwarding=1
+            for i in 3 4 5; do ip -n {s} addr add 10.99.2.$i/24 dev e0; done; ip -n {r} route add unreachable 10.99.3.0/24
+            ip netns exec {r} sysctl -qw net.ipv4.ip_forward=1 net.ipv4.icmp_ratelimit=0
+            ip netns exec {r} iptables -A FORWARD -p tcp --dport 7011:7012 -j DROP
+            ip netns exec {r} iptables -A FORWARD -p tcp -d 10.99.2.5 --dport 7014 -j REJECT --reject-with tcp-reset
+            ip netns exec {r} iptables -A FORWARD -s 10.99.2.2 -m length --length 1401:65535 -j DROP"));
+        // The programs run where this test does.
+        let me = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let unit = me.lines().find_map(|l| l.strip_prefix("0::")).unwrap().rsplit('/').next().unwrap().to_string();
+        let to = |unit: &str, name: &str, at: &[&str], of| serde_json::json!({"unit": unit, "to": name, "at": at, "checks": checks(of)});
+        let at = |port: u16, of| to(&unit, &port.to_string(), &[&format!("10.99.2.2:{port}")], of);
+        let stuck = |hold: u64| serde_json::json!({"silent": hold, "lost": hold, "not-reading": hold, "failing": hold});
+        let four = ["10.99.2.2:7014", "10.99.2.3:7014", "10.99.2.4:7014", "10.99.2.5:7014"];
+        let client = order(serde_json::json!({"connections": [
+            at(7001, stuck(3)), at(7002, stuck(3)), at(7003, stuck(3)), at(7005, stuck(3)), at(7006, stuck(1)), to("other.service", "other", &["10.99.2.2:7001"], stuck(3)),
+            at(7010, stuck(3)), at(7011, stuck(3)), at(7012, serde_json::json!({"failing": 0})), to(&unit, "7013", &["10.99.3.1:7013"], stuck(3)),
+            to(&unit, "one of 4", &four, serde_json::json!({"failing": {"hold_s": 4, "share": 0.1}})), to(&unit, "any of 4", &four, serde_json::json!({"failing": 4})),
+            at(7015, stuck(3)), at(7016, stuck(3)), at(7017, serde_json::json!({"quiet": 3})), at(7018, serde_json::json!({"quiet": 3})),
+            at(7019, serde_json::json!({"absent": {"hold_s": 3, "least": 2}})), at(7020, serde_json::json!({"absent": {"hold_s": 3, "least": 1}})),
+            at(7021, stuck(3)), at(7022, stuck(3)), at(7023, stuck(3)),
+            to(&unit, "7024", &["[fd99::2:2]:7024"], stuck(3)), at(7025, stuck(3))]}));
+        let mut server = order(serde_json::json!({"listeners": ([7001, 7002, 7003, 7004, 7005, 7006, 7009, 7021, 7023].map(|p|
+            serde_json::json!({"unit": "s", "at": format!("0.0.0.0:{p}"), "checks": checks(if p == 7004 { serde_json::json!({"full": 3}) } else {
+                let hold = if p == 7006 { 1 } else { 3 };
+                serde_json::json!({"closed": 3, "full": 3, "lost": 3, "not-reading": 3, "not-answering": hold})})})))}));
+        server.listeners.push(serde_json::from_value(serde_json::json!({"unit": "s", "at": "[fd99::2:2]:7024",
+            "checks": checks(serde_json::json!({"closed": 3, "not-answering": 3}))})).unwrap());
+        let sockwatch = std::env::var("BEAT_TEST_SOCKWATCH").expect("BEAT_TEST_SOCKWATCH");
+        // What one end says over 12 s, (name, state, who is at the other end, how attempts end), and what is wrong at the end of it.
+        type Said = BTreeSet<(String, String, String, String)>;
+        let look = |network: &str, order: &Order| -> std::thread::JoinHandle<(Said, BTreeSet<(String, String)>)> {
+            let mut run = Command::new("ip").args(["netns", "exec", network, &sockwatch]).args(arguments(order)).stdout(Stdio::piped()).spawn().unwrap();
+            let mut looker = Looker::new(order);
+            std::thread::spawn(move || {
+                let mut all = Said::new();
+                for line in std::io::BufRead::lines(std::io::BufReader::new(run.stdout.take().unwrap())).take(12) {
+                    for l in looker.look(&serde_json::from_str(&line.unwrap()).unwrap(), crate::unix_now() as u64) {
+                        let l: serde_json::Value = serde_json::from_str(&l).unwrap();
+                        let f = |k: &str| l[k].as_str().unwrap_or("").to_string();
+                        if f("state") != FINE {
+                            all.insert((f("name"), f("state"), f("peers"), f("outcome")));
+                        }
+                    }
+                }
+                let _ = (run.kill(), run.wait());
+                let last = looker.watched.iter().flat_map(|w| w.said.iter().flatten().map(|s| (w.name.clone(), s.to_string()))).collect();
+                (all, last)
+            })
+        };
+        let mut start = |network: &str, script: &str| {
+            up.1.push(Command::new("ip").args(["netns", "exec", network, "python3", "-Ic", script]).stdin(Stdio::null()).spawn().unwrap());
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        start(&s, SERVER);
+        // One sockwatch at each end from before anything went wrong, and one that finds it all stuck already.
+        let before = (look(&c, &client), look(&s, &server));
+        std::thread::sleep(Duration::from_secs(1));
+        start(&c, CLIENT);
+        std::thread::sleep(Duration::from_secs(2));
+        let after = (look(&c, &client), look(&s, &server));
+        for (when, (client, server)) in [("before", before), ("after", after)] {
+            let ((mut client, mut at_last), (mut server, mut server_at_last)) = (client.join().unwrap(), server.join().unwrap());
+            let expect = |of: &[(&str, &str, &str, &str)]| of.iter().map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string())).collect::<Said>();
+            let first = when == "before";
+            let mut want = expect(&[
+                ("7001", "silent", "10.99.2.2", ""),
+                ("7023", "silent", "10.99.2.2", ""),
+                ("7024", "silent", "fd99::2:2", ""),
+                ("7025", "silent", "10.99.2.2", ""),
+                ("7002", "silent", "10.99.2.2", ""), // the answer was lost, the request was not
+                ("7003", "not-reading", "10.99.2.2", ""),
+                ("7010", "failing", "10.99.2.2", "refused"),
+                ("7011", "failing", "10.99.2.2", "timeout"),
+                ("7013", "failing", "10.99.3.1", "unreachable"),
+                ("one of 4", "failing", "10.99.2.5", "refused"),
+                ("7015", "failing", "10.99.2.2", "cut"),
+                ("7017", "quiet", "10.99.2.2", ""),
+                ("7019", "absent", "", ""),
+                ("7022", "failing", "10.99.2.2", "no port left"),
+            ]);
+            // Nothing of: 7005, which is busy; another service's; any of the 4; one that is reset when idle; a heart that beats; a
+            // long upload.
+            let mut last: BTreeSet<_> = want.iter().map(|(name, state, ..)| (name.clone(), state.clone())).collect();
+            if first {
+                last.insert(("7012".into(), "failing".into())); // the program waits still
+                want.extend(expect(&[("7012", "failing", "10.99.2.2", "timeout"), ("7006", "silent", "10.99.2.2", "")])); // one wait of 1.5 s
+            } else {
+                // Its second try was near the start of this look: seen or not.
+                client.retain(|s| s.0 != "7012");
+                at_last.retain(|s| s.0 != "7012");
+            }
+            assert_eq!((client, at_last), (want, last), "{when}");
+            let mut want = expect(&[
+                ("[fd99::2:2]:7024", "not-answering", "fd99::1:2", ""),
+                ("0.0.0.0:7023", "not-answering", "10.99.1.2", ""),
+                ("0.0.0.0:7002", "lost", "10.99.1.2", ""),
+                ("0.0.0.0:7003", "not-answering", "10.99.1.2", ""), // it does not even read
+                ("0.0.0.0:7004", "full", "", ""),
+                ("0.0.0.0:7009", "closed", "", ""),
+            ]);
+            let mut last: BTreeSet<_> = want.iter().map(|(name, state, ..)| (name.clone(), state.clone())).collect();
+            if first {
+                want.extend(expect(&[("0.0.0.0:7006", "not-answering", "10.99.1.2", ""), ("0.0.0.0:7001", "not-answering", "10.99.1.2", "")]));
+                last.insert(("0.0.0.0:7001".into(), "not-answering".into()));
+            } else {
+                // The request came in one tick of the kernel's clock with the answer before it: by its times it was answered.
+                server.retain(|s| s.0 != "0.0.0.0:7001");
+                server_at_last.retain(|s| s.0 != "0.0.0.0:7001");
+            }
+            assert_eq!((server, server_at_last), (want, last), "{when}");
+        }
+    }
+}

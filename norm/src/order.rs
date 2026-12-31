@@ -6,10 +6,12 @@
 //! of": where, when, by how much. Whether it matters is decided by dispatch, never here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::proportion::Proportion;
+use crate::state::Fault;
 use crate::{Change, CounterSpec, Model, Norm, Season, Shape};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,9 +30,67 @@ pub struct Order {
     /// Files and directories to watch for changes: absolute paths. Each change is an observation of the source `file`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Ports that should be listened on. Whether each one is, is the state of the source `listener`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<Listener>,
+    /// What services connect to. How their connections fare is the state of the source `connection`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<Connection>,
     #[serde(default)]
     pub settings: OrderSettings,
     pub watchpoints: Vec<Watchpoint>,
+}
+
+/// How one thing about a port or a connection is judged. There are no defaults: only who knows the service and its
+/// protocol can say, and `why` says what they took the numbers from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    /// How long it must last before it is a hit.
+    pub hold_s: u64,
+    /// With `failing`: what share of the attempts must fail, from 0 to 1. Without it, all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
+    /// With `absent`: how many connections there should always be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least: Option<u64>,
+    pub why: String,
+}
+
+/// By the state that it is about, such as `silent`: the sensor's sources say which there are.
+pub type Checks = BTreeMap<String, Check>;
+
+/// A TCP port that a service should be listening on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    pub unit: String,
+    /// `ADDRESS:PORT` as the service is configured, `0.0.0.0:PORT` or `[::]:PORT` for every address of the host, or
+    /// `*:PORT` where any address will do.
+    pub at: String,
+    pub checks: Checks,
+}
+
+/// Something that a service connects to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    /// The service that connects, or `kernel` for the kernel's own connections, such as NFS.
+    pub unit: String,
+    /// The other end as the service's configuration names it, such as `db-2:5432`. A hit says it as it is here.
+    pub to: String,
+    /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change.
+    pub at: Vec<String>,
+    pub checks: Checks,
+}
+
+/// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port.
+pub fn address(at: &str) -> Option<(Option<IpAddr>, u16)> {
+    let (addr, port) = match at.strip_prefix("*:") {
+        Some(port) => (None, port.parse().ok()?),
+        None => at.parse::<std::net::SocketAddr>().map(|a| (Some(a.ip()), a.port())).ok()?,
+    };
+    (port != 0).then_some((addr, port))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +138,8 @@ pub enum Measure {
     FirstSeen,
     /// Every observation.
     Each,
+    /// What is wrong with the key, as an observation's `state` says, from then on. `fine` is nothing.
+    State,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -108,6 +170,9 @@ pub struct Trigger {
     pub above: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub below: Option<f64>,
+    /// With `state`: report what is wrong, once for each fault, and its end. What counts is in the order's `checks`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +206,9 @@ pub struct Observation {
     /// How many occurrences this observation stands for (a recording may carry counts); 1 by default.
     #[serde(default)]
     pub count: Option<f64>,
+    /// For a state: since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     /// Caused by the sensor itself: dropped before any watchpoint.
     #[serde(default)]
     pub own: bool,
@@ -153,12 +221,14 @@ pub struct Hit {
     pub watchpoint: String,
     pub key: BTreeMap<String, String>,
     pub t: u64,
-    /// `new`, `always`, `departure`, `above`, `below`, `overflow` (more keys than the order allows), or `quota` (more
+    /// `new`, `always`, `departure`, `above`, `below`, `state`, `overflow` (more keys than the order allows), or `quota` (more
     /// hits than the sensor sends: `reached`, then `back` with how many were held).
     pub trigger: String,
-    /// For departure: `up`, `down`, `back`, `new_normal`; for above and below: `crossed`, `back`.
+    /// For departure: `up`, `down`, `back`, `new_normal`; for above and below: `crossed`, `back`;
+    /// for a state: its name, `back`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
+    /// How far from normal, in the measure's unit. For a state: how many seconds it has lasted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +239,14 @@ pub struct Hit {
     pub who: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
+    /// For a state of connections: the addresses at the other end, the first few, and `count` how many connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<String>,
+    /// For `failing`: how most of the attempts ended (`count` is how many failed), and what share of all of them failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
 }
 
 /// One series' value in the interval just closed, and what its model expected (None while it learns), with the
@@ -213,6 +291,7 @@ struct Key {
     who: Option<String>,
     above: bool,
     below: bool,
+    fault: Fault,
 }
 
 const OTHER: &str = "*other*";
@@ -239,7 +318,7 @@ impl Engine {
         }
         let start = *self.start.get_or_insert(obs.t);
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
-        let mut out = Vec::new();
+        let mut out = self.due(obs.t);
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
             if wp.source != obs.source {
                 continue;
@@ -282,6 +361,16 @@ impl Engine {
                                 k.matched += n;
                             }
                         }
+                        Measure::State => {
+                            let state = obs.fields.get("state").map_or("-", |s| s);
+                            if let Some(by) = k.fault.saw(state, obs.t, obs.since.unwrap_or(obs.t)) {
+                                out.push(Hit {
+                                    change: Some(state.into()), by: Some(by as f64), count: obs.count.map(|n| n as u64), share: obs.value,
+                                    peers: obs.fields.get("peers").cloned(), outcome: obs.fields.get("outcome").cloned(),
+                                    ..hit(&self.order, wp, k.fields.clone(), obs.t, "state")
+                                });
+                            }
+                        }
                         Measure::FirstSeen => unreachable!(),
                     }
                     if who.is_some() {
@@ -290,6 +379,26 @@ impl Engine {
                 }
             }
         }
+        out
+    }
+
+    /// When a fault will be over if nothing more is seen of it: `due` says so then.
+    pub fn due_at(&self) -> Option<u64> {
+        let settle = self.order.settings.interval_s;
+        self.wires.iter().flat_map(|w| w.keys.values().filter_map(|k| k.fault.over_at(settle))).min()
+    }
+
+    /// The faults that are over at `t`: a whole interval passed with nothing wrong.
+    pub fn due(&mut self, t: u64) -> Vec<Hit> {
+        let mut out = Vec::new();
+        for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires).filter(|(wp, _)| wp.measure == Measure::State) {
+            for k in wire.keys.values_mut() {
+                if let Some(by) = k.fault.over(t, self.order.settings.interval_s) {
+                    out.push(Hit { change: Some("back".into()), by: Some(by as f64), ..hit(&self.order, wp, k.fields.clone(), t, "state") });
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.watchpoint, &a.key).cmp(&(&b.watchpoint, &b.key)));
         out
     }
 
@@ -320,7 +429,7 @@ impl Engine {
                         }
                         None
                     }
-                    Measure::FirstSeen => None,
+                    Measure::FirstSeen | Measure::State => None,
                 };
                 (k.count, k.sum, k.n, k.matched) = (0.0, 0.0, 0.0, 0.0);
                 let Some(x) = x else { continue };
@@ -418,6 +527,9 @@ fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, tr
         model: None,
         who: None,
         count: None,
+        peers: None,
+        outcome: None,
+        share: None,
     }
 }
 

@@ -46,13 +46,16 @@ Start with five to ten watchpoints. Each should have a sentence that says what y
 | `oom` | the kernel killed a process for memory | `process` | memory that ran out |
 | `log` | a line in the journal, or in a file named in `logs` | `unit` (for a file, its path), `level`, `template` (the line with numbers and quoted text taken out) | errors, new kinds of message, a service gone quiet |
 | `file` | a file or directory named in `files` changed | `path`, `change` | a configuration edited, a release switched, a certificate renewed |
+| `listener` | what is wrong with a port named in `listeners` | `unit`, `at` | a service that is down, takes no connection, or does not answer |
+| `connection` | what is wrong with a service's connections to what `connections` names | `unit`, `to` | a database that refuses, or does not answer; one bad instance of four; a broken path |
 | `cpu`, `memory` | the host's busy or used share, in percent, each interval | none | load, a host running out |
 | `unit-memory` | a service's memory in MiB, each interval | `unit` | leaks |
 | `io` | a disk's traffic in MiB a second, each interval | `device` | a busy or silent disk |
 
 Levels are `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` and `debug`.
 
-**Not watched:** files the order does not name, what a change to a file was and who made it, network connections, disk space, latency, and anything inside an application that it
+**Not watched:** files the order does not name, what a change to a file was and who made it, connections the order does not name,
+disk space, latency, and anything inside an application that it
 does not log. Cover those with a question.
 
 ## Watching what a program reads
@@ -85,6 +88,111 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 - After a hit, ask three things. What does it say now? Who was logged in? Did the program start before the change? If it
   did, it may still be running the old content.
 
+## Watching the network
+
+Name the ports a service should listen on, and what it connects to. Its configuration says both. For each, say what would
+be wrong there:
+
+```json
+{"listeners": [{"unit": "orders-api.service", "at": "0.0.0.0:8000", "checks": {
+    "closed": {"hold_s": 30, "why": "a restart took 8 s in the journal, and a deploy restarts it once"},
+    "not-answering": {"hold_s": 10, "why": "the balancer gives up after 15 s; the slowest request logged took 2 s"}}}],
+ "connections": [{"unit": "orders-api.service", "to": "db-1:5432", "at": ["10.42.0.168:5432"], "checks": {
+    "silent": {"hold_s": 3, "why": "statement_timeout is 5 s, and the slow query log starts at 500 ms"},
+    "failing": {"hold_s": 20, "why": "the pool tries again each second, and postgres restarts in 6 s"},
+    "lost": {"hold_s": 5, "why": "one network, no loss expected"}}}],
+ "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": true}},
+                 {"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]}
+```
+
+| check | of | wrong when, for `hold_s` | look at |
+| --- | --- | --- | --- |
+| `closed` | a listener | nothing listens there: the service is down, still starting, or opened another address | the service |
+| `full` | a listener | as many clients wait to be accepted as may, and one more got no answer | the service: too busy, or stuck |
+| `not-answering` | a listener | a client sent something, and the service has sent nothing since | the service, then what it waits for |
+| `failing` | a connection | attempts to connect fail and none succeeds, or a connection ends while an answer was to come | `outcome`, below |
+| `silent` | a connection | what we asked arrived, and no answer comes | the program at the other end: a lock, a dead disk |
+| `lost` | both | what is sent is not acknowledged, and is sent again | the way there, then the other host |
+| `not-reading` | both | the other end takes no more data | the program at the other end: too slow, or stuck |
+| `quiet` | both | nothing has come on an open connection | the other end, or what lies between: it may be gone without a word |
+| `absent` | both | fewer connections are open than `least` | the service that should hold them |
+
+A listener's `lost`, `not-reading`, `quiet` and `absent` are of its clients. `outcome` says how attempts failed:
+
+| `outcome` | means |
+| --- | --- |
+| `refused` | the host is up, and nothing listens there. A firewall that rejects looks the same |
+| `timeout` | no answer to the first try or the second: the host is down, or something drops packets on the way |
+| `unreachable` | a router on the way says that it knows no way there |
+| `cut` | it was connected, and ended before the answer came |
+| `no port left` | this host has no free port of its own towards that address |
+
+**None of these is wrong by itself.** There are no defaults: which checks to name, and each `hold_s`, follow from what the
+connection is for. `why` must say what you took the number from.
+
+### Few protocols behave really differently
+
+Three questions decide: who owes whom an answer, and within what time; should the connection always be there; what is between
+the two ends. Find the row, then read the numbers in this service's own configuration.
+
+| pattern | for example | check | leave out | the numbers are in |
+| --- | --- | --- | --- | --- |
+| request and answer | HTTP/1.1, a database without a pool | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
+| the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
+| the same, on an instance | what is behind that balancer, or a managed one | `closed`, `full`, `not-answering` | `absent` | the balancer's timeout (an AWS ALB: 60 s) |
+| a pool | a service to PostgreSQL or MySQL | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | `statement_timeout`, the pool's settings |
+| many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent` or `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
+| a bounded wait | a Kafka consumer, long polling | `silent`, well above the wait; `absent` | | `fetch.max.wait.ms` (500 ms), the client's own timeout |
+| heartbeats | RabbitMQ, WebSocket with pings | `quiet`, a little above the interval; `absent` | `silent`, unless every message is answered | the negotiated heartbeat (RabbitMQ: a frame each half of it) |
+| a stream | a PostgreSQL standby, on its host | `quiet`, `absent`, `lost` | `silent`: its reports get no answer | half of the sender's timeout (`wal_sender_timeout`) |
+| one way | syslog over TCP, Graphite | `failing`, `not-reading`, `lost` | `silent`: there is never an answer | how long the sender's queue lasts |
+| only to see that it lives | a health check | `failing` | the rest | how many failures the prober allows |
+| the kernel's own | NFS (`kernel`, `*:2049`) | `silent`, `lost` | `absent`, `quiet` | `timeo` in the mount (60 s) |
+
+When you do not know the protocol, name `failing` and `lost` only, and say so in `why`. That it was silent all week does not
+tell: it may have been broken all week.
+
+### The numbers
+
+- **`closed`:** longer than an ordinary restart. Take it from how long this service's restarts took.
+- **`silent`, `not-answering`:** how long *one* request may wait. Longer than its slowest ordinary answer, and **shorter than the time
+  after which the client gives up**, or no wait is ever long enough. Some clients give up early: Kafka's console producer
+  after 1.5 s.
+- **`failing`:** without `share`, it fails until one attempt succeeds, and has lasted from the first failure to the last. So for
+  a pool that tries again at once, longer than a restart. For a nightly job, 0: the first failure counts.
+- **`failing` with `share`:** where the good instances hide a bad one behind one address. With one of four bad, about a
+  quarter fails: `{"hold_s": 60, "share": 0.1, ...}`. The share is of the attempts in the last half of `hold_s`, and takes
+  three failures at least, so an outage of less than half of `hold_s` is not said. A balancer that stops trying a bad
+  instance keeps the share low: there, name each instance.
+- **`quiet`:** above the longest pause the protocol leaves. Libraries may send pings less often than they were told.
+- **`absent`:** longer than the client takes to connect again. `least` is how many there always should be, most often 1.
+
+**What to name.** In `at`, a listener's `0.0.0.0:8000` or `[::]:8000` is every address of the host, so a service that listens
+only on `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address, and `*:8000` any. For a connection, `to` is the name in
+the configuration, and `at` its addresses, resolved on that host. Use `*:443` where they change. The unit `kernel` is for the
+kernel's own connections, such as NFS (`*:2049`).
+
+**What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
+each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
+`peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
+part of them. Take an `interval_s` longer than the pause before a client tries again.
+
+**Read both ends.** When an answer is lost on its way back, the client is `silent` and looks as if the server hung. Only the
+server's `lost` says that it was the network. Where only one end is watched, say so.
+
+- **Leave `lost` and `quiet` out** for a port open to the internet: people close their laptops.
+- **Every wait of `hold_s` or longer is seen,** a single one too. The shortest is one second.
+- **Not seen:** an error inside a healthy answer, an answer that stops halfway (its server's `lost` shows it), one hung
+  request among others on the same connection, a dead peer on an idle connection without heartbeats, a name that does not
+  resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and which program has a port. A port that systemd opens for a
+  service (a `.socket` unit) is open while the service is down.
+- **At the start** of a watch, a request that already hung is found by the kernel's own times, and a few are missed.
+- With version 1 cgroups, which service made a connection is not known: all of the host's to that
+  address count.
+- Where the kernel does not take the programs that look (`sensor/bpf`), the sensor says that ports and connections are not
+  watched, and goes on with the rest of the order.
+- A sensor from before these sources refuses the order, and says that `listeners` or `connections` is an unknown field.
+
 ## The parts of a watchpoint
 
 ```json
@@ -98,6 +206,7 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 | `"each"` | every observation | `{"always": true}` |
 | `"count"` | how many in an interval | `departure`, `above`, `below` |
 | `{"ratio": {"level": "err"}}` | the share of observations that match | `departure`, `above`, `below` |
+| `"state"` | what is wrong with it: only for `listener` and `connection`, which take no other. What counts is in their `checks` | `{"state": true}` |
 | `"value"` | the level itself: only for `cpu`, `memory`, `unit-memory` and `io`, which take no other | `departure`, `above`, `below` |
 
 - **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
@@ -112,7 +221,7 @@ unit file, and says which line named each. Name the ones that matter in `files`:
 
 `settings` are for the whole order: `interval_s` (60), `learn_s` (1200), `max_keys` (1000 a watchpoint; the total over
 all watchpoints is at most 10000). Say `max_keys` when there are more than ten watchpoints. `logs` names up to 8 log
-files to follow, and `files` up to 128 files and directories to watch for changes.
+files to follow, `files` up to 128 files and directories to watch for changes, and `listeners` and `connections` up to 64 each.
 
 ## A first order
 
@@ -199,8 +308,8 @@ No hits means nothing only where the state is `watching`.
 
 | field | means |
 | --- | --- |
-| `trigger` | `new`, `always`, `departure`, `above`, `below`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
-| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back` |
+| `trigger` | `new`, `always`, `departure`, `above`, `below`, `state`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
+| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back`; for a state, its name and `back` |
 | `by`, `score` | how far from normal, in the measure's unit and as a measure of how unlikely |
 | `who` | the person who logged in, where known |
 | `template` | `sha256:…`. Log text stays on the host, because it may hold secrets. The hash says "a new kind of line from this unit". To read it, ask for that unit's log around that time |

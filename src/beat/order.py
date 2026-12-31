@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import ask, estate, seal, wire
 
-BODY = {"files", "logs", "settings", "watchpoints"}        # what a person or an agent writes
+BODY = {"connections", "files", "listeners", "logs", "settings", "watchpoints"}        # what a person or an agent writes
 SIGNED = {"version", "owner", "expires", "order"}  # what setting it fills in: dropped from an order shown and edited
 LIFE_DAYS = 30                                    # the sensor's limit
 LEARN_S = 20 * 60                                 # the sensor's default settings.learn_s
@@ -34,7 +34,7 @@ def guide() -> str:
 def body(order: object) -> dict:
     """The part of an order its author writes; RuntimeError for what is not one. The limits are the sensor's to check."""
     if not isinstance(order, dict) or not isinstance(order.get("watchpoints"), list):
-        raise RuntimeError("not an order: a JSON object with `watchpoints` (a list), and optionally `settings`, `logs` and `files`")
+        raise RuntimeError("not an order: a JSON object with `watchpoints` (a list), and optionally `settings`, `logs`, `files`, `listeners` and `connections`")
     if unknown := set(order) - BODY - SIGNED:
         raise RuntimeError(f"an order has no {', '.join(sorted(unknown))}: only {', '.join(sorted(BODY))}")
     return {k: v for k, v in order.items() if k in BODY}

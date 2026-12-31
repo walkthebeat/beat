@@ -6,16 +6,18 @@
 //! The hits go to stdout. As root: it starts systemd units. docs/security.md, "What a watchpoint can do", says what
 //! holds and why.
 //!
-//! Two units, under fixed names, so a host has one watcher and its limits are the host's:
+//! Three units, under fixed names, so a host has one watcher and its limits are the host's:
 //!   beat-watch       the watcher: the journal's readers' group, no capability (CAP_DAC_READ_SEARCH when the order
 //!                    follows log files), the limits of WATCH_LIMITS.
 //!   beat-watch-exec  execsnoop, only when the order watches `exec`. It needs CAP_PERFMON, which also reads any
 //!                    process's environment, so it is apart: its output is the watcher's stdin.
-//! The files an order watches for changes are looked at from here (watch_files.rs), and only what changed goes in.
+//!   beat-watch-net   sockwatch, only when the order watches ports or connections. It is in the host's network, to see its
+//!                    sockets, and may not make one. Its output comes here (watch_sockets.rs).
+//! The files an order names are looked at from here (watch_files.rs), and only what changed goes in.
 //! Their streams are named pipes that the unit's own process opens (`beat-sensor watch-io`, then the program). Handing
 //! ours to systemd (`systemd-run --pipe`) fails where SELinux is enforcing: it does not let the bus carry a service's
 //! file descriptors, and the bus closes the connection.
-//! Neither can write to the host, but for the watcher's series directory (`--series`: its own two files of the last two
+//! None can write to the host, but for the watcher's series directory (`--series`: its own two files of the last two
 //! hours), open a connection or signal a process that is not its own user's. Their file system is empty but for
 //! programs, /proc, /sys, and what visible() binds.
 
@@ -32,13 +34,16 @@ use crate::runner::{bind_word, question_user, HARDENING, PRIVATE_NETWORK, RUN_DI
 
 const WATCH: &str = "beat-watch";
 const EXEC: &str = "beat-watch-exec";
+const NET: &str = "beat-watch-net";
 /// Judgements. Measured on 2 CPUs: the watcher 0.13% of a CPU in a two-hour lab run, and 4 MiB; execsnoop's unit 80 MiB
 /// as it starts, with buffers that grow with the CPUs.
 const WATCH_LIMITS: [&str; 3] = ["MemoryMax=256M", "CPUQuota=20%", "TasksMax=64"];
+/// sockwatch took 5 MiB for 10,000 connections, and 0.3% of a CPU with the reading of its lines.
+const NET_LIMITS: [&str; 3] = ["MemoryMax=256M", "CPUQuota=10%", "TasksMax=8"];
 const EXEC_LIMITS: [&str; 3] = ["MemoryMax=256M", "CPUQuota=10%", "TasksMax=8"];
 /// How long systemd waits past the order's end before it stops a watcher that has not ended by itself.
 const GRACE_S: u64 = 60;
-/// Top-level directories both units see as the host has them: programs and the kernel's. /tmp and /dev are private.
+/// Top-level directories the units see as the host has them: programs and the kernel's. /tmp and /dev are private.
 const SHOWN: [&str; 6] = ["usr", "nix", "proc", "sys", "dev", "tmp"];
 /// What the watcher reads, besides: users' names, and the journal. `-`: where there is one.
 const READS: [&str; 4] = ["/etc/passwd", "/etc/machine-id", "-/var/log/journal", "-/run/log/journal"];
@@ -58,7 +63,7 @@ struct Options {
 
 /// What `beat-sensor watch` says when it goes on without a source that does not work on this host (orders.rs).
 pub const WITHOUT: &str = "watch: without a source: ";
-/// execsnoop that fails this soon was refused by the kernel. One that fails later worked: the whole watch starts again.
+/// A program in the kernel that fails this soon was refused by it. One that fails later worked: the whole watch starts again.
 const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn parse(argv: &[String]) -> anyhow::Result<Options> {
@@ -92,25 +97,32 @@ fn parse(argv: &[String]) -> anyhow::Result<Options> {
 
 pub async fn run(argv: &[String]) -> anyhow::Result<()> {
     let o = parse(argv)?;
-    if once(&o, true).await? {
-        // Debian keeps perf events for CAP_SYS_ADMIN, which the unit does not get. Its setting does not tell: Ubuntu's is
-        // stricter and lets CAP_PERFMON. So it is tried, each time the watch starts.
-        eprintln!("{WITHOUT}programs are not watched: execsnoop does not run on this kernel");
-        once(&o, false).await?;
+    // Debian keeps perf events for CAP_SYS_ADMIN, which execsnoop's unit does not get, and an old kernel does not take
+    // sockwatch. No setting tells, so each is tried, each time the watch starts.
+    let mut without = Vec::new();
+    while let Some(refused) = once(&o, &without).await? {
+        eprintln!("{WITHOUT}{}", match refused {
+            EXEC => "programs are not watched: execsnoop did not start here (the journal says why)",
+            _ => "ports and connections are not watched: sockwatch did not start here (the journal says why)",
+        });
+        without.push(refused);
     }
     Ok(())
 }
 
-/// One run of the units, until the watcher ends or a signal comes. Whether execsnoop was refused, and nothing else was wrong.
-async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
+/// One run of the units but `without`, until the watcher ends or a signal comes. The one that the kernel refused, if nothing
+/// else was wrong.
+async fn once(o: &Options, without: &[&str]) -> anyhow::Result<Option<&'static str>> {
     let order = crate::watch::read_order(&o.order)?;
     let (user, uid) = question_user(&o.user).map_err(anyhow::Error::msg)?;
     let logs = log_binds(&order.logs, &o.probe).await?;
-    let execsnoop = match (programs && order.watchpoints.iter().any(|w| w.source == "exec"), &o.bpf_tools) {
-        (true, None) => bail!("the order watches `exec`: --bpf-tools is required"),
-        (true, Some(d)) => Some(d.join("execsnoop")),
-        (false, _) => None,
+    let tool = |unit: &str, sources: &[&str], name: &str| {
+        let wanted = !without.contains(&unit) && order.watchpoints.iter().any(|w| sources.contains(&w.source.as_str()));
+        wanted.then(|| o.bpf_tools.as_ref().map(|d| d.join(name)).with_context(|| format!("the order watches {sources:?}: --bpf-tools is required")))
+            .transpose()
     };
+    let execsnoop = tool(EXEC, &["exec"], "execsnoop")?;
+    let sockwatch = tool(NET, &["listener", "connection"], "sockwatch")?;
     if let Some(p) = &o.observations {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).with_context(|| p.display().to_string())?;
@@ -132,16 +144,25 @@ async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
         Some(_) => Some(pipes.make("exec")?),
         None => None,
     };
-    let looking = match order.files.is_empty() {
-        true => None,
-        false => {
-            // Open at both ends before the watcher is: it reads the pipe's end only when the looking ends.
-            let p = pipes.make("files")?;
-            let read = pipe::OpenOptions::new().open_receiver(&p)?;
-            let write = pipe::OpenOptions::new().open_sender(&p)?;
-            Some((p, read, tokio::spawn(crate::watch_files::watch(order.files.clone(), write))))
-        }
-    };
+    // What is looked at from here: the pipe to the watcher, its argument, and the task. A pipe is open at both ends before
+    // the watcher is: it reads the pipe's end only when the looking ends.
+    let mut looking = Vec::new();
+    if !order.files.is_empty() {
+        let (p, read, write) = pipes.both("files")?;
+        looking.push(("--files", p, read, tokio::spawn(crate::watch_files::watch(order.files.clone(), write))));
+    }
+    let mut net = None;
+    if let Some(p) = &sockwatch {
+        let mut props = net_props(common(&user, life, &hidden, &o.unit_props));
+        props.extend(visible(p)?);
+        let args = [vec![p.display().to_string()], crate::watch_sockets::arguments(&order)].concat();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (ours, theirs) = tokio::io::duplex(64 << 10);
+        net = Some(Unit::start(o, &pipes, NET, props, &args, None, Out::Copy(Box::new(theirs)), Box::new(tokio::io::stderr()))
+            .context("starting sockwatch's unit")?);
+        let (p, read, write) = pipes.both("sockets")?;
+        looking.push(("--sockets", p, read, tokio::spawn(crate::watch_sockets::watch(order.clone(), tokio::io::BufReader::new(ours), write))));
+    }
     let mut exec = None;
     if let (Some(p), Some(to)) = (&execsnoop, &between) {
         let mut props = exec_props(common(&user, life, &hidden, &o.unit_props));
@@ -159,9 +180,9 @@ async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
     if exec.is_some() {
         args.push("--exec".into());
     }
-    if let Some((p, ..)) = &looking {
-        props.push(format!("BindReadOnlyPaths={}", word(p.parent().expect("made by Pipes"))?));
-        args.extend(["--files".into(), p.display().to_string()]);
+    for (arg, p, ..) in &looking {
+        props.push(bound(p)?);
+        args.extend([arg.to_string(), inside(p).display().to_string()]);
     }
     if let Some(p) = &o.observations {
         let p = absolute(p)?;
@@ -180,45 +201,54 @@ async fn once(o: &Options, programs: bool) -> anyhow::Result<bool> {
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
     // execsnoop's end is the watcher's: it reads the end of its pipe. One that never opened the pipe leaves the watcher
-    // waiting for it, so the watcher is given a moment and no more.
-    let exec_ended = async {
-        match &mut exec {
-            Some(e) => e.run.wait().await,
-            None => std::future::pending().await,
-        }
-    };
-    let without_exec = async {
-        let s = exec_ended.await;
+    // waiting for it, so the watcher is given a moment and no more. sockwatch's end is not the watcher's until then.
+    let one_ended = async {
+        let ended = tokio::select! {
+            s = end(&mut exec) => ("execsnoop", s?),
+            s = end(&mut net) => ("sockwatch", s?),
+        };
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        s
+        anyhow::Ok(ended)
     };
     let started = std::time::Instant::now();
     let ended = tokio::select! {
         status = watcher.run.wait() => Some(("the watcher", status?)),
-        status = without_exec => Some(("execsnoop", status?)),
+        ended = one_ended => Some(ended?),
         _ = term.recv() => None,
         _ = int.recv() => None,
     };
-    // The watcher ends when a source does, a moment before systemd says so of execsnoop's unit. Refused is an exit with an
+    // The watcher ends when a source does, a moment before systemd says so of that one's unit. Refused is an exit with an
     // error: a signal (no code) is somebody stopping all of this.
-    let refused = match (&ended, &mut exec) {
-        (Some(_), Some(e)) if started.elapsed() < REFUSED_WITHIN => {
-            tokio::time::timeout(std::time::Duration::from_secs(3), e.run.wait()).await.is_ok_and(|s| s.is_ok_and(|s| s.code().is_some_and(|c| c != 0)))
+    let mut refused = None;
+    if ended.is_some() && started.elapsed() < REFUSED_WITHIN {
+        for (name, unit) in [(EXEC, &mut exec), (NET, &mut net)] {
+            let status = tokio::time::timeout(std::time::Duration::from_secs(3), end(unit)).await;
+            if status.is_ok_and(|s| s.is_ok_and(|s| s.code().is_some_and(|c| c != 0))) {
+                refused = Some(name);
+                break;
+            }
         }
-        _ => false,
-    };
+    }
     stop(&o.systemd).await;
-    if let Some((.., task)) = looking {
+    for (.., task) in looking {
         task.abort();
     }
     watcher.finish().await?;
-    if let Some(e) = exec {
-        e.finish().await?;
+    for u in [exec, net].into_iter().flatten() {
+        u.finish().await?;
     }
     match ended {
-        _ if refused => Ok(true),
-        Some((who, s)) if !s.success() || who == "execsnoop" => bail!("{who} ended: {s}"),
-        _ => Ok(false),
+        _ if refused.is_some() => Ok(refused),
+        Some((who, s)) if !s.success() || who != "the watcher" => bail!("{who} ended: {s}"),
+        _ => Ok(None),
+    }
+}
+
+/// The end of a unit, if there is one.
+async fn end(u: &mut Option<Unit>) -> std::io::Result<std::process::ExitStatus> {
+    match u {
+        Some(u) => u.run.wait().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -250,6 +280,26 @@ impl Pipes {
         std::os::unix::fs::chown(&pipe, Some(self.uid), None)?;
         Ok(pipe)
     }
+
+    /// A pipe, open at both ends.
+    fn both(&self, name: &str) -> anyhow::Result<(PathBuf, pipe::Receiver, pipe::Sender)> {
+        let p = self.make(name)?;
+        let read = pipe::OpenOptions::new().open_receiver(&p)?;
+        let write = pipe::OpenOptions::new().open_sender(&p)?;
+        Ok((p, read, write))
+    }
+}
+
+/// Where a unit has a pipe: its directory is right under /run there. systemd makes the directories above a bind, and an old one
+/// (249) makes them root's alone: a unit without CAP_DAC_READ_SEARCH would not get to its own pipe.
+fn inside(pipe: &Path) -> PathBuf {
+    let dir = pipe.parent().and_then(Path::file_name).expect("made by Pipes");
+    Path::new("/run").join(dir).join("pipe")
+}
+
+fn bound(pipe: &Path) -> anyhow::Result<String> {
+    let dir = |p: &Path| word(p.parent().expect("made by Pipes"));
+    Ok(format!("BindReadOnlyPaths={}:{}", dir(pipe)?, dir(&inside(pipe))?))
 }
 
 impl Drop for Pipes {
@@ -288,12 +338,12 @@ impl Unit {
                 p
             }
         };
-        let mut args = vec![me.display().to_string(), "watch-io".into(), out_pipe.display().to_string(), err_pipe.display().to_string(),
-                            stdin.map_or("-".into(), |p| p.display().to_string())];
+        let mut args = vec![me.display().to_string(), "watch-io".into(), inside(&out_pipe).display().to_string(),
+                            inside(&err_pipe).display().to_string(), stdin.map_or("-".into(), |p| inside(p).display().to_string())];
         args.extend(argv.iter().map(|a| a.to_string()));
         props.extend(visible(&me)?);
         for p in [Some(out_pipe.as_path()), Some(&err_pipe), stdin].into_iter().flatten() {
-            props.push(format!("BindReadOnlyPaths={}", word(p.parent().expect("made by Pipes"))?));
+            props.push(bound(p)?);
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         Ok(Unit { run: unit(o, name, &props, &args).stdin(Stdio::null()).spawn()?, copies })
@@ -359,11 +409,11 @@ pub fn io(argv: &[String]) -> anyhow::Result<()> {
     Err(std::process::Command::new(program).args(args).exec()).with_context(|| program.clone())
 }
 
-/// Stops both units, and waits until systemd has forgotten them: their names are free only then.
+/// Stops the units, and waits until systemd has forgotten them: their names are free only then.
 pub async fn stop(systemd: &Path) {
     let systemctl = |args: &[&str]| {
         let mut c = Command::new(systemd.join("systemctl"));
-        c.args(args).args([WATCH, EXEC]).stderr(Stdio::null());
+        c.args(args).args([WATCH, EXEC, NET]).stderr(Stdio::null());
         c
     };
     let _ = systemctl(&["--quiet", "stop"]).status().await;
@@ -381,7 +431,7 @@ pub async fn stop(systemd: &Path) {
 fn unit(o: &Options, name: &str, props: &[String], argv: &[&str]) -> Command {
     let mut c = Command::new(o.systemd.join("systemd-run"));
     c.args(["--quiet", "--wait", "--collect", "--service-type=exec", "--unit", name]);
-    c.arg(format!("--description=beat standing order: {}", if name == EXEC { "programs started" } else { "the watcher" }));
+    c.arg(format!("--description=beat standing order: {}", match name { EXEC => "programs started", NET => "ports and connections", _ => "the watcher" }));
     // Its threads by the host's CPUs would be more than TasksMax on a large host.
     c.args(["-E", "LANG=C.UTF-8", "-E", "TOKIO_WORKER_THREADS=2"]);
     for p in props {
@@ -391,7 +441,7 @@ fn unit(o: &Options, name: &str, props: &[String], argv: &[&str]) -> Command {
     c
 }
 
-/// What both units have.
+/// What the units have.
 fn common(user: &str, life: u64, hidden: &[String], unit_props: &[String]) -> Vec<String> {
     // ProtectHome= mounts /home and /root back over the empty ones (measured on systemd 255).
     let mut props: Vec<String> = HARDENING.iter().filter(|p| !p.starts_with("ProtectHome=")).map(|s| s.to_string()).collect();
@@ -416,6 +466,16 @@ fn watch_props(mut props: Vec<String>, log_binds: Vec<String>) -> Vec<String> {
 fn exec_props(mut props: Vec<String>) -> Vec<String> {
     props.extend(EXEC_LIMITS.map(String::from));
     props.extend(capabilities("CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH"));
+    props
+}
+
+/// In the host's network: sockwatch looks at the network it is in. It may make no socket of any kind there.
+fn net_props(mut props: Vec<String>) -> Vec<String> {
+    props.retain(|p| p != PRIVATE_NETWORK);
+    // Not even one of the host's abstract UNIX sockets. io_uring makes sockets past the filter.
+    props.push("SystemCallFilter=~socket:EPERM io_uring_setup:EPERM".into());
+    props.extend(NET_LIMITS.map(String::from));
+    props.extend(capabilities("CAP_BPF CAP_PERFMON"));
     props
 }
 
@@ -630,6 +690,8 @@ for n, f in [
         let plain = tried(got(watch_props(common(&user, 60, &hidden, &[]), Vec::new())).await);
         println!("-- execsnoop's unit");
         let exec = tried(got(exec_props(common(&user, 60, &hidden, &[]))).await);
+        println!("-- sockwatch's unit");
+        let net = tried(got(net_props(common(&user, 60, &hidden, &[]))).await);
         println!("-- the watcher, at its end");
         let started = std::time::Instant::now();
         let late = unit(&o, &format!("beat-watch-test-{me}"), &watch_props(common(&user, 2, &hidden, &[]), Vec::new()), &["/usr/bin/sleep", "60"])
@@ -646,6 +708,7 @@ for n, f in [
         assert_eq!(may(&plain), ["journal", "cgroup", "stat", "passwd"]);
         // It can read another process's environment (kernels that let CAP_PERFMON): why it is apart. Nothing else.
         assert!(may(&exec).iter().all(|n| ["environ", "cgroup", "stat"].contains(&n.as_str())), "{exec:?}");
+        assert!(may(&net).iter().all(|n| ["environ", "cgroup", "stat"].contains(&n.as_str())), "{net:?}");
         assert!(!late.success() && started.elapsed().as_secs() < 30, "systemd ends it when the order's time is over");
     }
 }

@@ -120,3 +120,36 @@ fn each_interval_says_what_each_series_measured_and_what_was_expected() {
     let error = still.iter().find(|p| p.watchpoint == "levels" && p.key["level"] == "ERROR").unwrap();
     assert_eq!(error.since, Some(101 * 60 + 59), "and keeps saying it while it lasts");
 }
+
+#[test]
+fn a_state_hits_once_and_so_does_its_end() {
+    let order: Order = serde_json::from_str(r#"{
+      "version": 3, "settings": {"interval_s": 60, "learn_s": 1200},
+      "connections": [{"unit": "api.service", "to": "db-1:5432", "at": ["10.0.0.1:5432"],
+                       "checks": {"silent": {"hold_s": 3, "why": "queries take 1 s"}, "failing": {"hold_s": 9, "share": 0.1, "why": "one of 4"}}}],
+      "watchpoints": [{"id": "db", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]
+    }"#).unwrap();
+    let mut e = Engine::new(order);
+    let api = |t, state, since| {
+        let mut o = obs(t, "connection", &[("unit", "api.service"), ("to", "db-1:5432"), ("state", state), ("peers", "10.0.0.1")], None);
+        (o.since, o.count) = (since, Some(2.0));
+        o
+    };
+    assert_eq!(e.observe(&api(10, "fine", None)), []);
+    // Learning does not hold it back.
+    let hits = e.observe(&api(100, "silent", Some(96)));
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].trigger.as_str(), hits[0].change.as_deref(), hits[0].by, hits[0].peers.as_deref(), hits[0].count),
+               ("state", Some("silent"), Some(4.0), Some("10.0.0.1"), Some(2)));
+    assert_eq!((e.observe(&api(101, "silent", Some(97))), e.interval(109)), (vec![], vec![]), "said once");
+    let mut failing = api(105, "failing", Some(90));
+    failing.value = Some(0.25);
+    failing.fields.insert("outcome".into(), "refused".into());
+    let also = &e.observe(&failing)[0];
+    assert_eq!((also.change.as_deref(), also.outcome.as_deref(), also.share), (Some("failing"), Some("refused"), Some(0.25)), "another thing is wrong too");
+    assert_eq!((e.observe(&api(110, "fine", None)), e.due(169)), (vec![], vec![]));
+    assert_eq!(e.due_at(), Some(170), "over once a whole interval passed without it");
+    let back = &e.due(170)[0];
+    assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(20.0), None));
+    assert_eq!((e.due_at(), e.due(500)), (None, vec![]));
+}

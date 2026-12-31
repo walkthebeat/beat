@@ -14,11 +14,12 @@ mod order;
 mod proportion;
 mod seasonal;
 mod sparse;
+pub mod state;
 pub mod template;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use order::{Departure, Engine, Measure, ModelSpec, Observation, Order, Hit, Point, Trigger, Watchpoint};
+pub use order::{address, Check, Checks, Departure, Connection, Engine, Listener, Measure, ModelSpec, Observation, Order, Hit, Point, Trigger, Watchpoint};
 
 use hourly::Hourly;
 use level::Level;
