@@ -15,8 +15,8 @@ tell the SRE what it said. Do not edit `beat.json` or run from another directory
 
 beat does the comparing, counting and log grouping for you; your job is to ask the right question of the right
 hosts and interpret the answer. If your client defers MCP tools, load all of beat's at once, before the first
-call: `survey`, `run`, `logs`, `query`, `analyze` and `inventory` (Claude Code: ToolSearch
-`select:mcp__beat__survey,mcp__beat__run,mcp__beat__logs,mcp__beat__query,mcp__beat__analyze,mcp__beat__inventory`;
+call: `survey`, `run`, `logs`, `query`, `analyze`, `inventory`, `orders` and `hits` (Claude Code: ToolSearch
+`select:mcp__beat__survey,mcp__beat__run,mcp__beat__logs,mcp__beat__query,mcp__beat__analyze,mcp__beat__inventory,mcp__beat__orders,mcp__beat__hits`;
 another client: its tool search, for each of them). Loading only the tool the first step needs hides the rest:
 without `logs` and `query` you cannot ask what beat already recorded, and you end up counting by hand.
 
@@ -34,7 +34,8 @@ without `logs` and `query` you cannot ask what beat already recorded, and you en
 | An earlier survey again (more history) | `analyze <survey id>`; its logs: `logs <survey id>` |
 | Was this seen before? Same thing, different numbers? | `survey` / `analyze`: `analysis.seen_before` compares each fact with the same fact in earlier surveys of any question and host (instances and versions recognised from history); `query` over `facts` for more |
 | What has been recorded so far, across hosts, probes and time | `query`: read-only SQL over `changes` (an event log), `series` (time series), `log_minutes` (log lines per minute), `log_values` (per value: 503s per minute), `facts` (every record as a fact, comparable across questions and instances) and `observations` (every record); every survey and run is kept |
-| Keep an eye on this, tell me if it comes back | a standing order: `set_order` (its description is the guide to picking watchpoints). Keep the order in `orders/<name>.json`, with the sentence that says why beside each watchpoint in `orders/<name>.md` |
+| Keep an eye on this, tell me if it comes back | a standing order: `set_order` (its description is the guide to picking watchpoints). Keep the order in `orders/<name>.json`, with its notes in `orders/<name>.md` |
+| "That is normal here", "that was a false alarm" | the order's notes, the check itself if it is wrong, and `brief.md` for the dispatcher (the `investigate` skill, "Teach the watch") |
 | What happened overnight, or since the deploy? | `hits`, where hosts are watched (`orders` says which), then `survey` and `run` for what they point at |
 | What did the dispatcher call? What was that incident? | `episodes`, then the `investigate` skill; `explain` says what it was |
 | What did beat discover here? Show it to the team | `page.md`; the `page` skill writes and updates it |
@@ -57,6 +58,8 @@ it drafts a report for walkthebeat, and the SRE decides what is sent.
 | `hosts/<host>/model.md` | **interpreted** | you, during discovery; the SRE approves by committing |
 | `hosts/<host>/questions.md` | open questions | you; the SRE answers them, usually by stating an annotation |
 | `page.md` | **interpreted** | you, with the `page` skill: what was discovered on the estate and what happened since, for its operators; the SRE approves by committing |
+| `orders/<name>.json`, `orders/<name>.md` | what is watched, and notes: what is expected, what back to normal looks like, what each hit turned out to be | you, during discovery and after each investigation |
+| `brief.md` | what the dispatcher knows of this system: it reads this, and nothing else in the estate | you, from the models and the notes; `@BEAT@ dispatch set --brief brief.md` sends it |
 | `annotations/*.md` | **stated by people** | you, from what the SRE tells you, or the SRE by hand |
 | `incidents/<date>-<slug>.md` | **interpreted** (an investigation's result) | you, during the `investigate` skill; the SRE approves by committing |
 

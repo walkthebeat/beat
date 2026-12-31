@@ -42,6 +42,11 @@ You are not done when you can name a busy process. You are done only when all of
    to test. Restate the symptom as something measurable ("order batches: none completed since
    14:00"). Read the tier's `model.md` (its expectations: cadence, log pairs, what normal looks like) and the
    annotations that apply — that is your baseline. Never judge "slow" without "slow versus what".
+   Where hosts are watched (`orders`), read `hits` from before the symptom began, on every host: they say what became
+   unlike itself, where and when, also what has ended since. A hit is a lead to test like any other, and no hit clears only
+   what an order watches. A hit on a port or a connection is what one end saw: go to the other end at once, also when it
+   sent no hit, and ask that host about the same connection while it is still wrong. The order's notes (`orders/<name>.md`)
+   say what is normal there, and what earlier hits turned out to be.
 2. **Fleet first: isolate the subset.** `survey` the relevant probes over the whole tier, not one host; its grouping
    shows drift, rare values and inconsistencies — the few hosts that differ. Record which hosts, and the metric that
    separates them. Do not visit hosts one by one and compare yourself.
@@ -72,11 +77,15 @@ You are not done when you can name a busy process. You are done only when all of
    check). Tag every line observed / stated / inferred. It belongs with the estate — committed and queryable later
    ("has this happened on these hosts before?").
 8. **Update the page.** Use the `page` skill to put into `page.md` what is known now and was not: the cause, a line that turned
-   out wrong, a file that is now watched. If the incident showed something that should have been watched, propose it to the
-   SRE for the standing order. If the dispatcher called this incident, say what it was with `explain`: the confirmed cause and what was
+   out wrong, a file that is now watched. If the dispatcher called this incident, say what it was with `explain`: the confirmed cause and what was
    done, in a few sentences. It goes on the timeline, and is read when the same thing comes up again.
    If it is still open and you checked that it is over, `resolve` closes it and says the same.
-9. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
+9. **Teach the watch.** What you and the SRE learned is lost for the next hit unless you write it where that is read. For each
+   watchpoint that hit, or should have, put into the order's notes (`orders/<name>.md`) whether it was a problem, something ordinary
+   or a wrong check, and what back to normal looks like there. Correct the order where a check was wrong or missing. What the
+   dispatcher should know from now on goes into `brief.md`, in a sentence or two: it reads that and never the notes.
+   `@BEAT@ dispatch set --brief brief.md` gives it the new one. How far you go without asking is the SRE's choice.
+10. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
    agrees. End with what your checks did **not** cover: "nothing else" is a claim about the checks you ran.
 
 ## When the cause is off-host
