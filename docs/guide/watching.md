@@ -182,7 +182,8 @@ kernel's own connections, such as NFS (`*:2049`).
 **What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
 each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
-part of them. Take an `interval_s` longer than the pause before a client tries again.
+part of them. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 90 s looks well
+for a minute between two failures, and `back` comes too early.
 
 **Every connection has two ends,** also inside one host. Watch both where you can. When an answer is lost on its way back, the
 client is `silent` and looks as if the server hung. Only the server's `lost` says that it was the network. Where only one end
@@ -282,8 +283,23 @@ beat hits --since 6h
 beat order end web-1
 ```
 
-Keep the file in your estate repository, so that the next person sees what is watched and why. An order ends by itself
-after at most 30 days, or when your credential does: set it again if it is still wanted.
+Keep the file in your estate repository, with notes beside it (`orders/<name>.md`), so that the next person sees what is watched
+and why.
+
+**The notes are where an order gets better.** No choice of watchpoints is right the first time. For each, say in plain words
+what is expected there, what back to normal looks like, and what was learned since, with the date:
+
+> `price-poll` to web-1:80. Asks every 90 s, on one connection that it keeps. Back to normal is two answers in a row, so about
+> three minutes; a `back` before that says nothing. 2026-12-31: the firewall forgot the idle connection, every second
+> request was lost.
+
+After each hit that someone looked into, write down what it was: a problem, something ordinary, or a wrong check. Correct the
+check too, if it was wrong. A note changes how the next hit is read, and never whether it is sent. When what happens does not
+fit the note, that is a finding.
+
+A changed note costs nothing. A changed order starts the learning again, on the hosts it is set on.
+
+An order ends by itself after at most 30 days, or when your credential does: set it again if it is still wanted.
 
 Every host is accounted for:
 
@@ -317,7 +333,7 @@ No hits means nothing only where the state is `watching`.
 | field | means |
 | --- | --- |
 | `trigger` | `new`, `always`, `departure`, `above`, `below`, `state`; `overflow`: more keys than `max_keys`, so this watchpoint no longer sees what is new; `quota`: over 300 hits in an hour, the rest only counted |
-| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back`; for a state, its name and `back` |
+| `change` | `up`, `down`, `back` (over), `new_normal` (it lasted, and is the normal now); for a fixed line, `crossed` and `back`; for a state, its name, and `back` when it was not seen for a while |
 | `by`, `score` | how far from normal, in the measure's unit and as a measure of how unlikely |
 | `who` | the person who logged in, where known |
 | `template` | `sha256:…`. Log text stays on the host, because it may hold secrets. The hash says "a new kind of line from this unit". To read it, ask for that unit's log around that time |

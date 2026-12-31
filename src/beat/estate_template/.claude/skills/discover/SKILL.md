@@ -102,6 +102,10 @@ Outputs:
    The ports a service listens on and what it connects to belong in `listeners` and `connections` (the same guide,
    "Watching the network"). Say which pattern each is, from what you know of the product, and take every number from its
    configuration or its history: `why` names the setting. Set the order only when the SRE agrees.
+   Keep notes beside each order (`orders/<name>.md`; the guide says what goes in): what is expected at each watchpoint, and what
+   back to normal looks like. They are a first guess, and each investigation corrects them. Where the dispatcher runs
+   (`@BEAT@ dispatch status`), write `brief.md` for it too: what the system is for, what it cannot run without, what it can lose,
+   what is normal.
 9. **Write the page.** Use the `page` skill: it makes `page.md`, or updates it with what this discovery found. Do it now, while
    you have the discovery in mind.
 10. **Show and ask.** The probes are the main artifact: show them first, then a few lines on the host (purpose, top
