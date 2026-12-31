@@ -44,7 +44,8 @@ You are not done when you can name a busy process. You are done only when all of
    annotations that apply — that is your baseline. Never judge "slow" without "slow versus what".
    Where hosts are watched (`orders`), read `hits` from before the symptom began, on every host: they say what became
    unlike itself, where and when, also what has ended since. A hit is a lead to test like any other, and no hit clears only
-   what an order watches. A hit on a connection names its other end: read the hits of both ends together.
+   what an order watches. A hit on a port or a connection is what one end saw: go to the other end at once, also when it
+   sent no hit, and ask that host about the same connection while it is still wrong.
 2. **Fleet first: isolate the subset.** `survey` the relevant probes over the whole tier, not one host; its grouping
    shows drift, rare values and inconsistencies — the few hosts that differ. Record which hosts, and the metric that
    separates them. Do not visit hosts one by one and compare yourself.

@@ -130,6 +130,12 @@ A listener's `lost`, `not-reading`, `quiet` and `absent` are of its clients. `ou
 **None of these is wrong by itself.** There are no defaults: which checks to name, and each `hold_s`, follow from what the
 connection is for. `why` must say what you took the number from.
 
+**Judge it as an SRE would.** Networks are flaky, and programs are written for that: a connection drops, and the program opens
+another at once. That is not a problem. A connection that a service needs, and that does not come back at once, is one,
+whatever is at the other end. So ask of each: does the service need it, how does it recover, and how soon would you expect it
+back? `hold_s` is that expectation. Whether it is 20 or 30 seconds matters little. That it is longer than the ordinary
+recovery, and shorter than what people would put up with, matters.
+
 ### Few protocols behave really differently
 
 Three questions decide: who owes whom an answer, and within what time; should the connection always be there; what is between
@@ -137,10 +143,9 @@ the two ends. Find the row, then read the numbers in this service's own configur
 
 | pattern | for example | check | leave out | the numbers are in |
 | --- | --- | --- | --- | --- |
-| request and answer | HTTP/1.1, a database without a pool | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
+| request and answer | HTTP/1.1, a client that connects for each request | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
 | the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
-| the same, on an instance | what is behind that balancer, or a managed one | `closed`, `full`, `not-answering` | `absent` | the balancer's timeout (an AWS ALB: 60 s) |
-| a pool | a service to PostgreSQL or MySQL | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | `statement_timeout`, the pool's settings |
+| a pool, kept open between requests | a service to its database, or to another service | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | the longest a request may run (`statement_timeout`), the pool's settings |
 | many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent` or `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
 | a bounded wait | a Kafka consumer, long polling | `silent`, well above the wait; `absent` | | `fetch.max.wait.ms` (500 ms), the client's own timeout |
 | heartbeats | RabbitMQ, WebSocket with pings | `quiet`, a little above the interval; `absent` | `silent`, unless every message is answered | the negotiated heartbeat (RabbitMQ: a frame each half of it) |
@@ -148,16 +153,18 @@ the two ends. Find the row, then read the numbers in this service's own configur
 | one way | syslog over TCP, Graphite | `failing`, `not-reading`, `lost` | `silent`: there is never an answer | how long the sender's queue lasts |
 | only to see that it lives | a health check | `failing` | the rest | how many failures the prober allows |
 | the kernel's own | NFS (`kernel`, `*:2049`) | `silent`, `lost` | `absent`, `quiet` | `timeo` in the mount (60 s) |
+| any of these, on the host that serves it | what is behind a balancer, what a pool connects to | `closed`, `full`; `lost` if its clients are on your own network; `not-answering` if each request gets an answer | `absent`, unless some client is always there | the time after which its clients give up (an AWS ALB: 60 s) |
 
 When you do not know the protocol, name `failing` and `lost` only, and say so in `why`. That it was silent all week does not
 tell: it may have been broken all week.
 
 ### The numbers
 
-- **`closed`:** longer than an ordinary restart. Take it from how long this service's restarts took.
+- **`closed`:** longer than an ordinary restart. The unit's journal shows how long its restarts took.
 - **`silent`, `not-answering`:** how long *one* request may wait. Longer than its slowest ordinary answer, and **shorter than the time
   after which the client gives up**, or no wait is ever long enough. Some clients give up early: Kafka's console producer
-  after 1.5 s.
+  after 1.5 s. That time may be set at either end, in the connection string, or in the program's code. If you did not find
+  it, say "not found", not "not set". A client that is idle has had its answer, so it is not a wait.
 - **`failing`:** without `share`, it fails until one attempt succeeds, and has lasted from the first failure to the last. So for
   a pool that tries again at once, longer than a restart. For a nightly job, 0: the first failure counts.
 - **`failing` with `share`:** where the good instances hide a bad one behind one address. With one of four bad, about a
@@ -177,8 +184,9 @@ each check is said once, and requests that hang one after the other are not a hi
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
 part of them. Take an `interval_s` longer than the pause before a client tries again.
 
-**Read both ends.** When an answer is lost on its way back, the client is `silent` and looks as if the server hung. Only the
-server's `lost` says that it was the network. Where only one end is watched, say so.
+**Every connection has two ends,** also inside one host. Watch both where you can. When an answer is lost on its way back, the
+client is `silent` and looks as if the server hung. Only the server's `lost` says that it was the network. Where only one end
+is watched, say so.
 
 - **Leave `lost` and `quiet` out** for a port open to the internet: people close their laptops.
 - **Every wait of `hold_s` or longer is seen,** a single one too. The shortest is one second.
