@@ -182,7 +182,7 @@ kernel's own connections, such as NFS (`*:2049`).
 **What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
 each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
-part of them. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 90 s looks well
+part of them. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 5 min looks well
 for a minute between two failures, and `back` comes too early.
 
 **Every connection has two ends,** also inside one host. Watch both where you can. When an answer is lost on its way back, the
@@ -289,9 +289,9 @@ and why.
 **The notes are where an order gets better.** No choice of watchpoints is right the first time. For each, say in plain words
 what is expected there, what back to normal looks like, and what was learned since, with the date:
 
-> `price-poll` to web-1:80. Asks every 90 s, on one connection that it keeps. Back to normal is two answers in a row, so about
-> three minutes; a `back` before that says nothing. 2026-12-31: the firewall forgot the idle connection, every second
-> request was lost.
+> `report-mailer` to relay-1:25. Connects once an hour, sends and closes. Back to normal is the next mail accepted, so up to an
+> hour; a `back` before that says nothing. 2026-12-31: refused for two minutes while the relay restarted after an upgrade,
+> and the mail went out at the next try. Ordinary.
 
 After each hit that someone looked into, write down what it was: a problem, something ordinary, or a wrong check. Correct the
 check too, if it was wrong. A note changes how the next hit is read, and never whether it is sent. When what happens does not
