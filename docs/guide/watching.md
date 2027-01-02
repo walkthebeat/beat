@@ -144,7 +144,7 @@ the two ends. Find the row, then read the numbers in this service's own configur
 | pattern | for example | check | leave out | the numbers are in |
 | --- | --- | --- | --- | --- |
 | request and answer | HTTP/1.1, a client that connects for each request | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
-| the same, to any one of several that a registry lists | etcd, Consul or SRV records | `*:*`, below: `failing` with a `share`, `silent`; the registry as a connection of its own | `absent` | how many there are: one bad of three is a third |
+| the same, to any one of several that a registry lists | etcd, Consul or SRV records | `*:*`, below: `failing`, `silent`; the registry as a connection of its own | `absent` | how soon the client sees that the registry changed |
 | the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
 | a pool, kept open between requests | a service to its database, or to another service | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | the longest a request may run (`statement_timeout`), the pool's settings |
 | many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent`; `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
@@ -187,7 +187,7 @@ records), and its clients read there where to go. Name the service, and not the 
 {"listeners": [{"unit": "catalog.service", "at": "*:*", "checks": {
     "closed": {"hold_s": 30, "why": "a restart took 3 s in the journal, and brings another port"}}}],
  "connections": [{"unit": "orders-api.service", "to": "catalog, from etcd", "at": ["*:*"], "checks": {
-    "failing": {"hold_s": 60, "share": 0.1, "why": "it picks one of three for each request, so one bad server is a third"}}}],
+    "failing": {"hold_s": 60, "why": "it reads the registry each minute, so for that long it may turn to a server that is gone"}}}],
  "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": true}},
                  {"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]}
 ```
@@ -197,7 +197,8 @@ records), and its clients read there where to go. Name the service, and not the 
 - It follows the service through restarts. `closed` then means that it listens on nothing at all. `0.0.0.0:*` leaves out what
   listens on `127.0.0.1` only.
 - The hit says which port: `peers` is `10.42.0.17:38039`, or `10.42.0.9 to port 38039` for a listener.
-- All the ends are judged together, and the good ones hide a bad one. So give `failing` a `share`.
+- **Each end is judged by itself,** so the good ones do not hide a bad one, and `failing` needs no `share`. An end that the client no
+  longer turns to is forgotten, such as a server's old port. With a `share`, all ends are judged together, as elsewhere.
 - Use it only where the port moves. A named port says more: that this very one is closed.
 - It needs cgroups of version 2, and a systemd unit: not `kernel`, and not a port that systemd opens for the service.
 

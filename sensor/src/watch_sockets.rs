@@ -218,6 +218,7 @@ struct Watched {
     /// Since when the port, or the connections together, are in a state.
     since: BTreeMap<&'static str, u64>,
     tries: Tries,
+    ends: Ends,
     /// What was wrong at the last look. None before the first.
     said: Option<BTreeSet<&'static str>>,
 }
@@ -303,6 +304,64 @@ impl Tries {
     }
 }
 
+/// The attempts to connect where the order leaves the port open, by the end that each was to. One that fails is not hidden by
+/// those that are well, and how often the client turns to it does not matter.
+#[derive(Default)]
+struct Ends(BTreeMap<(IpAddr, u16), End>);
+
+#[derive(Default)]
+struct End {
+    /// The first and the last that failed since one succeeded, how many did, and how.
+    failed: Option<(u64, u64, u64)>,
+    how: String,
+    /// Attempts to other ends since the last to this one.
+    passed: u64,
+}
+
+/// An end is no longer used once this many times as many attempts as there are ends went to others: who picks any one of them
+/// passes one over for so long once in e^10, 22,000 times.
+const PASSED: u64 = 10;
+/// Ends that are kept: of more, those that were passed over the longest are forgotten.
+const ENDS: usize = 256;
+
+impl Ends {
+    fn look(&mut self, tried: &[&Tried], check: &Check, t: u64, name: &dyn Fn(IpAddr, u16) -> String) -> Option<Wrong> {
+        let mut now: BTreeMap<(IpAddr, u16), Vec<&Tried>> = BTreeMap::new();
+        for a in tried {
+            now.entry((a.remote, a.port)).or_default().push(a);
+        }
+        // One that was cut was reached before.
+        let all = |of: &[&Tried]| of.iter().filter(|a| a.how != "cut").map(|a| a.n).sum::<u64>();
+        let every: u64 = now.values().map(|of| all(of)).sum();
+        for e in self.0.values_mut() {
+            e.passed += every;
+        }
+        for (end, of) in &now {
+            let e = self.0.entry(*end).or_default();
+            e.passed = 0;
+            let n = |how: &dyn Fn(&str) -> bool| of.iter().filter(|a| how(&a.how)).map(|a| a.n).sum::<u64>();
+            let bad = n(&|h| h != "reached");
+            if n(&|h| h == "reached") > n(&|h| h == "cut") {
+                e.failed = None;
+            } else if bad > 0 {
+                let (first, _, before) = e.failed.unwrap_or((t, t, 0));
+                e.failed = Some((first, t, before + bad));
+                e.how = of.iter().filter(|a| a.how != "reached").max_by_key(|a| a.n).map_or(String::new(), |a| a.how.clone());
+            }
+        }
+        let most = PASSED * self.0.len() as u64;
+        self.0.retain(|_, e| e.passed <= most);
+        while self.0.len() > ENDS {
+            let oldest = self.0.iter().max_by_key(|(_, e)| e.passed).map(|(end, _)| *end);
+            self.0.remove(&oldest?);
+        }
+        let long: Vec<_> = self.0.iter().filter_map(|(end, e)| e.failed.filter(|(first, last, _)| last - first >= check.hold_s).map(|f| (end, e, f))).collect();
+        let (_, worst, _) = long.iter().max_by_key(|(_, _, f)| f.2)?;
+        Some(Wrong { state: "failing", since: long.iter().map(|(_, _, f)| f.0).min()?, peers: names(&long.iter().map(|((ip, port), ..)| name(*ip, *port)).collect()),
+                     count: Some(long.iter().map(|(_, _, f)| f.2).sum()), outcome: Some(worst.how.clone()), share: None })
+    }
+}
+
 pub struct Looker {
     watched: Vec<Watched>,
     units: Units,
@@ -317,7 +376,7 @@ impl Looker {
             of.into_iter().filter_map(|a| address(a)).filter(|(_, port)| *port != 0).collect()
         };
         let watched = |source, unit: &String, name: &String, at: &[String], checks: &Checks| Watched {
-            source, unit: unit.clone(), name: name.clone(), at: wants(at), but: named(source, unit), checks: checks.clone(), since: BTreeMap::new(), tries: Tries::default(), said: None };
+            source, unit: unit.clone(), name: name.clone(), at: wants(at), but: named(source, unit), checks: checks.clone(), since: BTreeMap::new(), tries: Tries::default(), ends: Ends::default(), said: None };
         let listeners = order.listeners.iter().map(|l| watched("listener", &l.unit, &l.at, std::slice::from_ref(&l.at), &l.checks));
         let connections = order.connections.iter().map(|c| watched("connection", &c.unit, &c.to, &c.at, &c.checks));
         Looker {
@@ -355,7 +414,7 @@ impl Looker {
             }
             if let Some(check) = w.checks.get("failing") {
                 let tried: Vec<_> = seen.tried.iter().filter(|a| ours("to", a.remote, a.port, a.cgroup)).collect();
-                wrong.extend(w.tries.look(&tried, check, t, &end));
+                wrong.extend(if open && check.share.is_none() { w.ends.look(&tried, check, t, &end) } else { w.tries.look(&tried, check, t, &end) });
             }
             if w.checks.contains_key("absent") {
                 let open = seen.open.iter().filter(|o| ours(&o.way, o.at, o.port, o.cgroup)).map(|o| o.n).sum::<u64>();
@@ -629,7 +688,7 @@ for n in itertools.count():
     except OSError: pass"#;
         let o = order(serde_json::json!({
             "listeners": [{"unit": web, "at": "*:*", "checks": checks(serde_json::json!({"closed": 2, "not-answering": 2}))}],
-            "connections": [{"unit": app, "to": "any web", "at": ["*:*"], "checks": checks(serde_json::json!({"failing": {"hold_s": 2, "share": 0.2}, "silent": 2}))}]}));
+            "connections": [{"unit": app, "to": "any web", "at": ["*:*"], "checks": checks(serde_json::json!({"failing": 2, "silent": 2}))}]}));
         let sockwatch = std::env::var("BEAT_TEST_SOCKWATCH").expect("BEAT_TEST_SOCKWATCH");
         struct Look(std::process::Child, std::sync::mpsc::Receiver<(String, String, String)>);
         impl Drop for Look { fn drop(&mut self) { let _ = (self.0.kill(), self.0.wait()); } }
@@ -697,6 +756,37 @@ for n in itertools.count():
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(said, [Some("1 sleeping (S), 2 stopped (T)".into()), None]);
         assert!(frozen.ends_with(", the unit is frozen"), "{frozen}");
+    }
+
+    /// The network lab, 2027-01-02: a client asks any one of three servers every 2 s, and one was stopped. By chance it was not
+    /// asked for 34 s, and a share of all attempts never stayed high for long enough.
+    #[test]
+    fn one_end_of_several_fails_by_itself() {
+        let (mut ends, check) = (Ends::default(), serde_json::from_value::<Check>(serde_json::json!({"hold_s": 30, "why": "x"})).unwrap());
+        let bad = [0, 8, 10, 12, 14, 48, 52, 54, 56, 58, 64, 66, 70, 72, 82, 92];
+        let mut said = Vec::new();
+        for t in (0..160).step_by(2) {
+            let (ip, how) = if bad.contains(&t) { ("10.0.0.1", "refused") } else if t % 4 == 0 { ("10.0.0.2", "reached") } else { ("10.0.0.3", "reached") };
+            let tried = Tried { port: 40001, remote: ip.parse().unwrap(), how: how.into(), n: 1, cgroup: 0 };
+            let wrong = ends.look(&[&tried], &check, t, &|ip, port| format!("{ip}:{port}"));
+            if wrong.is_some() != (said.len() % 2 == 1) {
+                said.push((t, wrong.map(|w| (w.since, w.peers, w.count.unwrap(), w.outcome.unwrap()))));
+            }
+        }
+        // It is over once the client asks the others alone: the server has another port now, or is off the list.
+        assert_eq!(said, [(48, Some((0, "10.0.0.1:40001".into(), 6, "refused".into()))), (154, None)]);
+        // One that is reached again is well at once; one that is cut before it answers is not.
+        let mut look = |t, of: &[(&str, &str)]| {
+            let tried: Vec<_> = of.iter().map(|(ip, how)| Tried { port: 80, remote: ip.parse().unwrap(), how: how.to_string(), n: 1, cgroup: 0 }).collect();
+            ends.look(&tried.iter().collect::<Vec<_>>(), &check, t, &|ip, _| ip.to_string()).map(|w| (w.peers, w.outcome.unwrap()))
+        };
+        assert_eq!(look(200, &[("10.0.0.7", "reached"), ("10.0.0.7", "cut"), ("10.0.0.8", "timeout")]), None);
+        assert_eq!(look(230, &[("10.0.0.7", "reached"), ("10.0.0.7", "cut"), ("10.0.0.8", "reached")]), Some(("10.0.0.7".into(), "cut".into())));
+        assert_eq!(look(231, &[("10.0.0.7", "reached")]), None);
+        for n in 0..1000u32 {
+            look(300, &[(&std::net::Ipv4Addr::from(n + 1).to_string(), "refused")]);
+        }
+        assert!(ends.0.len() <= ENDS);
     }
 
     const SERVER: &str = r#"
