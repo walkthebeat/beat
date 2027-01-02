@@ -137,6 +137,10 @@ def ago(text: str) -> str:
     return text
 
 
+# What a group shows of its latest hit: all that the hit says, but the order and the time.
+LATEST = ("change", "by", "score", "count", "who", "model", "outcome", "share", "peers", "processes")
+
+
 def grouped(found: list[dict]) -> list[dict]:
     """Hits that say the same (watchpoint, key, trigger) as one, with how often, when and on which hosts; the latest
     first. The same on many hosts at once is usually one cause: a release, a timer, the network."""
@@ -146,7 +150,7 @@ def grouped(found: list[dict]) -> list[dict]:
         g = groups.setdefault(json.dumps([x["watchpoint"], h.get("key") or {}, h.get("trigger")], sort_keys=True), {
             "watchpoint": x["watchpoint"], "key": h.get("key") or {}, "trigger": h.get("trigger"), "hits": 0,
             "last": x["at"], "first": x["at"], "hosts": set(), "latest": {
-                k: h[k] for k in ("change", "by", "score", "count", "who", "model") if h.get(k) is not None}})
+                k: h[k] for k in LATEST if h.get(k) is not None}})
         g["hits"] += 1
         g["first"], g["last"] = min(g["first"], x["at"]), max(g["last"], x["at"])
         g["hosts"].add(x["host"])

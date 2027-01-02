@@ -41,7 +41,8 @@ You are not done when you can name a busy process. You are done only when all of
 1. **Frame and get normal.** For an incident that the dispatcher called, start from `episodes` with its id: its suspect is a lead
    to test. Restate the symptom as something measurable ("order batches: none completed since
    14:00"). Read the tier's `model.md` (its expectations: cadence, log pairs, what normal looks like) and the
-   annotations that apply — that is your baseline. Never judge "slow" without "slow versus what".
+   annotations that apply — that is your baseline. If `brief.md` lists a test for a cause seen before, and the symptom fits, run it: it
+   confirms that cause or rules it out. Without its answer, an old incident that looks the same is no evidence. Never judge "slow" without "slow versus what".
    Where hosts are watched (`orders`), read `hits` from before the symptom began, on every host: they say what became
    unlike itself, where and when, also what has ended since. A hit is a lead to test like any other, and no hit clears only
    what an order watches. A hit on a port or a connection is what one end saw: go to the other end at once, also when it
@@ -73,19 +74,27 @@ You are not done when you can name a busy process. You are done only when all of
    evidence that ruled each out.
 7. **Write the RCA.** `incidents/<date>-<slug>.md`: symptom and impact; a timeline (onset, the change, detection,
    resolution); the root cause as a named mechanism with the hosts it hit; the evidence (probe records, survey ids,
-   `trace()` output — cite them); alternatives ruled out; and what would catch it next time (a probe or a beat
+   `trace()` output — cite them); alternatives ruled out; and what would catch it sooner next time (a beat
    check). Tag every line observed / stated / inferred. It belongs with the estate — committed and queryable later
    ("has this happened on these hosts before?").
-8. **Update the page.** Use the `page` skill to put into `page.md` what is known now and was not: the cause, a line that turned
+8. **Leave a test for this cause.** What took you an hour should take the next one a minute. Write a probe in `probes/` that
+   confirms this cause or rules it out, from what told it apart here: the process states, the packets at both ends, the setting. At
+   its top, say what confirms it, what rules it out, and that anything else is not decided. Each rule names a record and a value. The
+   symptom alone confirms nothing: name the other causes that look the same, and what differs in each. Try it on this incident, on
+   a host where all is well, and on a look-alike if there was one (many probes can be given an earlier time and read the logs as
+   they were). Say which of these you could not do. List it in `brief.md` under the causes seen before.
+9. **Update the page.** Use the `page` skill to put into `page.md` what is known now and was not: the cause, a line that turned
    out wrong, a file that is now watched. If the dispatcher called this incident, say what it was with `explain`: the confirmed cause and what was
    done, in a few sentences. It goes on the timeline, and is read when the same thing comes up again.
    If it is still open and you checked that it is over, `resolve` closes it and says the same.
-9. **Teach the watch.** What you and the SRE learned is lost for the next hit unless you write it where that is read. For each
+10. **Teach the watch.** What you and the SRE learned is lost for the next hit unless you write it where that is read. For each
    watchpoint that hit, or should have, put into the order's notes (`orders/<name>.md`) whether it was a problem, something ordinary
-   or a wrong check, and what back to normal looks like there. Correct the order where a check was wrong or missing. What the
-   dispatcher should know from now on goes into `brief.md`, in a sentence or two: it reads that and never the notes.
+   or a wrong check, and what back to normal looks like there. Correct the order where a check was wrong or missing. What
+   triage should know from now on goes into `brief.md` (the `triage` skill says what it holds): that these hits were dealt with, the
+   test for the cause, what is normal and under which conditions, a problem that the SRE wants to leave and until when. Never what to
+   suspect. The dispatcher reads the brief and never the notes:
    `@BEAT@ dispatch set --brief brief.md` gives it the new one. How far you go without asking is the SRE's choice.
-10. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
+11. **Show and ask.** Lead with the cause and its evidence, then the RCA, what changed in `page.md`, and `git status`. Commit only when the SRE
    agrees. End with what your checks did **not** cover: "nothing else" is a claim about the checks you ran.
 
 ## When the cause is off-host

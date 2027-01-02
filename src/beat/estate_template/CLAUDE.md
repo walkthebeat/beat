@@ -36,6 +36,8 @@ without `logs` and `query` you cannot ask what beat already recorded, and you en
 | What has been recorded so far, across hosts, probes and time | `query`: read-only SQL over `changes` (an event log), `series` (time series), `log_minutes` (log lines per minute), `log_values` (per value: 503s per minute), `facts` (every record as a fact, comparable across questions and instances) and `observations` (every record); every survey and run is kept |
 | Keep an eye on this, tell me if it comes back | a standing order: `set_order` (its description is the guide to picking watchpoints). Keep the order in `orders/<name>.json`, with its notes in `orders/<name>.md` |
 | "That is normal here", "that was a false alarm" | the order's notes, the check itself if it is wrong, and `brief.md` for the dispatcher (the `investigate` skill, "Teach the watch") |
+| Is something wrong? What are these hits? | the `triage` skill: each group of hits is ignored by a note that fits, or escalated, with the cause where a test shows it |
+| "We are taking X down", "this can wait until morning" | `brief.md`, planned work or left for now: what, where, until when, who said so |
 | What happened overnight, or since the deploy? | `hits`, where hosts are watched (`orders` says which), then `survey` and `run` for what they point at |
 | What did the dispatcher call? What was that incident? | `episodes`, then the `investigate` skill; `explain` says what it was |
 | What did beat discover here? Show it to the team | `page.md`; the `page` skill writes and updates it |
@@ -59,7 +61,7 @@ it drafts a report for walkthebeat, and the SRE decides what is sent.
 | `hosts/<host>/questions.md` | open questions | you; the SRE answers them, usually by stating an annotation |
 | `page.md` | **interpreted** | you, with the `page` skill: what was discovered on the estate and what happened since, for its operators; the SRE approves by committing |
 | `orders/<name>.json`, `orders/<name>.md` | what is watched, and notes: what is expected, what back to normal looks like, what each hit turned out to be | you, during discovery and after each investigation |
-| `brief.md` | what the dispatcher knows of this system: it reads this, and nothing else in the estate | you, from the models and the notes; `@BEAT@ dispatch set --brief brief.md` sends it |
+| `brief.md` | what is known of this system by whoever goes through its hits: the `triage` skill, which says what the file holds, and the dispatcher, which reads nothing else in the estate | you, from the models and the notes; `@BEAT@ dispatch set --brief brief.md` sends it |
 | `annotations/*.md` | **stated by people** | you, from what the SRE tells you, or the SRE by hand |
 | `incidents/<date>-<slug>.md` | **interpreted** (an investigation's result) | you, during the `investigate` skill; the SRE approves by committing |
 
@@ -95,7 +97,7 @@ expiring, unsourced) are drawn here, from the records, not inside probes.
   checks you ran, not about the host.
 - **An investigation ends with an RCA.** Record it under `incidents/<date>-<slug>.md` (the `investigate` skill):
   symptom, impact, timeline, the cause stated as a mechanism, the hosts it hit, the evidence (probe records, survey
-  ids, `trace()` output), and the alternatives ruled out. It is committed with the estate so the next incident can
+  ids, `trace()` output), and the alternatives ruled out. With it goes a probe that confirms this cause or rules it out. It is committed with the estate so the next incident can
   find it — not left in a closed ticket. The cause is a mechanism, never just the name of a busy process.
 
 ## Annotations

@@ -489,6 +489,9 @@ async def with_live(p: dict) -> dict:
     return p
 
 
+VALUES_MAX = 100  # of a survey, the records few enough to read as they are
+
+
 async def report(name: str, source: str, hosts: list[str] | None = None, timeout: int = 120, history: int = 3,
                  records: bool = False, via: str = "beat ask", subjects: list[dict] | None = None,
                  selector: str | None = None, params: dict | None = None, why: str | None = None) -> dict:
@@ -496,12 +499,15 @@ async def report(name: str, source: str, hosts: list[str] | None = None, timeout
     `beat ask --analyze`): who answered what (categories by answer hash, with record counts and errors), the
     analysis across the hosts (analysis.get: groups, dimensions, rare values, inconsistencies, drift since this
     question's previous survey) and, when the probe emitted log summaries, the logs compared across hosts with a
-    proposed curated template set (logs.get). Raw records only with `records`."""
+    proposed curated template set (logs.get). Raw records only with `records`, or where there is little to compare: no two
+    hosts answered the same, and the values are few (`values`). Both ends of a connection are such a pair."""
     s = await ask(name, source, hosts, timeout, via=via, subjects=subjects, selector=selector, params=params,
                   why=why)
     out: dict = {"survey": s["survey"], "asked": s["expected"], "answers": []}
     if s.get("standing"):
         out["standing"] = s["standing"]
+    sizes = [(len(c["targets"]), len((c["answer"] or {}).get("records") or [])) for c in categories(s)]
+    few = all(hosts == 1 for hosts, n in sizes if n) and sum(n for _, n in sizes) <= VALUES_MAX
     for c in categories(s):
         a = c["answer"] or {}
         row = {"hosts": sorted(c["targets"]), "outcome": c["outcome"], "records": len(a.get("records") or [])}
@@ -513,6 +519,8 @@ async def report(name: str, source: str, hosts: list[str] | None = None, timeout
             row["why"] = c["why"]
         if records and a:
             row["answer"] = a
+        elif few and a.get("records"):
+            row["values"] = [f"{r['subject']} {r['key']} = {r['value']}" for r in a["records"]]
         out["answers"].append(row)
     if not s["answers"]:
         return out

@@ -66,7 +66,7 @@ def _main() -> None:
     ak.add_argument("--why", metavar="TEXT", help="what this survey is asked for, in a sentence (the hypothesis it "
                     "tests): recorded with it, so whoever reads it later knows why it was asked")
     ak.add_argument("--timeout", type=int, default=120, help="the question's time limit on each sensor, seconds")
-    ak.add_argument("--show", action="store_true", help="print each distinct answer")
+    ak.add_argument("--show", action="store_true", help="print each distinct answer, and what the probe printed")
     ak.add_argument("--profile", action="store_true", help="also time each host call on each host, and print where "
                     "each host's time went with its slowest calls")
     ak.add_argument("--json", action="store_true", help="print the whole survey as JSON")
@@ -413,6 +413,8 @@ def _service(a) -> None:
                 print(f"        failure: {json.dumps(f)}")
             for r in ans.get("records") or []:
                 print(f"        {json.dumps(r, ensure_ascii=False)}")
+            for line in (ans.get("diag") or "").splitlines():
+                print(f"        print: {line}")
     for line in s["standing"]:
         print(f"  {line}")
     if a.profile:
