@@ -742,18 +742,14 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
             // Nothing of: 7026, where a ping was sent back; 7005, which is busy; another service's; any of the 4; one that is reset when idle; a heart that beats; a
             // long upload.
             let mut last: BTreeSet<_> = want.iter().map(|(name, state, ..)| (name.clone(), state.clone())).collect();
-            // Found at the start, it is only the one that sent last.
-            if !first {
-                want.extend(expect(&[("7026", "silent", "10.99.2.2", "")]));
-                last.insert(("7026".into(), "silent".into()));
-            }
             if first {
                 last.insert(("7012".into(), "failing".into())); // the program waits still
                 want.extend(expect(&[("7012", "failing", "10.99.2.2", "timeout"), ("7006", "silent", "10.99.2.2", "")])); // one wait of 1.5 s
             } else {
-                // Its second try was near the start of this look: seen or not.
-                client.retain(|s| s.0 != "7012");
-                at_last.retain(|s| s.0 != "7012");
+                // 7012's second try was near the start of this look: seen or not. 7026's ping was before it, so there is only who sent
+                // last, and no telling if both did in one tick of the kernel's clock.
+                client.retain(|s| !["7012", "7026"].contains(&&s.0[..]));
+                at_last.retain(|s| !["7012", "7026"].contains(&&s.0[..]));
             }
             assert_eq!((client, at_last), (want, last), "{when}");
             let mut want = expect(&[
@@ -769,11 +765,9 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
                 want.extend(expect(&[("0.0.0.0:7006", "not-answering", "10.99.1.2", ""), ("0.0.0.0:7001", "not-answering", "10.99.1.2", "")]));
                 last.insert(("0.0.0.0:7001".into(), "not-answering".into()));
             } else {
-                want.extend(expect(&[("0.0.0.0:7026", "not-answering", "10.99.1.2", "")]));
-                last.insert(("0.0.0.0:7026".into(), "not-answering".into()));
                 // The request came in one tick of the kernel's clock with the answer before it: by its times it was answered.
-                server.retain(|s| s.0 != "0.0.0.0:7001");
-                server_at_last.retain(|s| s.0 != "0.0.0.0:7001");
+                server.retain(|s| !["0.0.0.0:7001", "0.0.0.0:7026"].contains(&&s.0[..]));
+                server_at_last.retain(|s| !["0.0.0.0:7001", "0.0.0.0:7026"].contains(&&s.0[..]));
             }
             assert_eq!((server, server_at_last), (want, last), "{when}");
         }

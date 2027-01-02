@@ -198,7 +198,7 @@ is watched, say so.
   service (a `.socket` unit) is open while the service is down.
 - **At the start** of a watch, a request that already hung is found by the kernel's own times, and a few are missed.
 - **Keep-alive pings** of gRPC and HTTP/2 are not waits: after a pause, a small message goes one way and as much comes back. But a
-  connection whose last message was one when the watch started looks as if it waits, until the next message.
+  connection whose last message was one when the watch started may look as if it waits, until the next message.
 - With version 1 cgroups, which service made a connection is not known: all of the host's to that
   address count.
 - Where the kernel does not take the programs that look (`sensor/bpf`), the sensor says that ports and connections are not
