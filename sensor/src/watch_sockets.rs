@@ -18,7 +18,8 @@
 //!   quiet          nothing came for longer than the protocol ever leaves between two messages
 //!   absent         fewer connections are open than there always should be
 //! None is wrong by itself. Which of them say something of a connection, and how long is too long, is the order's to say
-//! (`checks`). It is judged here, because a wait is over or not by what sockwatch says, and no later clock can tell.
+//! (`checks`). Where the order names no port (`*:*`), it is the unit's sockets that are looked at, by the cgroup that each was
+//! made in. It is judged here, because a wait is over or not by what sockwatch says, and no later clock can tell.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -80,6 +81,8 @@ struct Open {
 
 #[derive(Deserialize)]
 struct Listening {
+    #[serde(default)]
+    cgroup: u64,
     on: IpAddr,
     port: u16,
     v6only: bool,
@@ -88,33 +91,46 @@ struct Listening {
 
 /// What sockwatch is to look at. A wait under a second is every busy server's, so a shorter `hold_s` is a second.
 pub fn arguments(order: &Order) -> Vec<String> {
-    let port = |a: &String| address(a).map_or(0, |(_, port)| port);
-    let conns = |way: &str, port: u16, checks: &Checks| {
+    let conns = |way: &str, a: &String, unit: &str, checks: &Checks| {
         let ms = checks.iter().filter(|(s, _)| STUCK.contains(&s.as_str())).map(|(_, c)| c.hold_s.max(1) * 1000).min().unwrap_or(86_400_000);
         let also = |state: &str, word: &'static str| if checks.contains_key(state) { word } else { "" };
-        format!("{way}:{port}:{ms}{}{}", also("quiet", ":quiet"), also("absent", ":open"))
+        socket(way, a, unit, &format!(":{ms}{}{}", also("quiet", ":quiet"), also("absent", ":open")))
     };
     let mut args = BTreeSet::new();
     for l in &order.listeners {
-        args.insert(format!("listen:{}", port(&l.at)));
+        args.insert(socket("listen", &l.at, &l.unit, ""));
         // A busy port's clients are followed only if somebody asks.
         if l.checks.keys().any(|s| s == "absent" || STUCK.contains(&s.as_str())) {
-            args.insert(conns("from", port(&l.at), &l.checks));
+            args.insert(conns("from", &l.at, &l.unit, &l.checks));
         }
     }
     for c in &order.connections {
-        args.extend(c.at.iter().map(|a| conns("to", port(a), &c.checks)));
+        args.extend(c.at.iter().map(|a| conns("to", a, &c.unit, &c.checks)));
     }
     args.into_iter().collect()
 }
 
+/// An argument for sockwatch: about a port, or about a unit where the order leaves the port open.
+fn socket(way: &str, at: &str, unit: &str, how: &str) -> String {
+    match address(at) {
+        Some((_, 0)) | None => format!("{way}:*{how}={unit}"),
+        Some((_, port)) => format!("{way}:{port}{how}"),
+    }
+}
+
+/// Whether the order leaves a port open. Then the unit of each socket must be known: cgroups of version 2.
+pub fn by_unit(order: &Order) -> bool {
+    arguments(order).iter().any(|a| a.contains('='))
+}
+
+/// An address, or any, and a port, or 0 for any.
 type Want = (Option<IpAddr>, u16);
 
 /// Whether what listens on `s` takes what comes to `want`.
 fn takes(want: Want, s: &Listening) -> bool {
     let (on, port) = (s.on, s.port);
     let every = on == IpAddr::from(Ipv6Addr::UNSPECIFIED);
-    port == want.1 && match want.0 {
+    (want.1 == 0 || port == want.1) && match want.0 {
         None => true,
         Some(ip @ IpAddr::V4(_)) => on == ip || on == IpAddr::from(Ipv4Addr::UNSPECIFIED) || every && !s.v6only,
         Some(ip) => on == ip || every,
@@ -123,7 +139,7 @@ fn takes(want: Want, s: &Listening) -> bool {
 
 /// Whether an address is one of `want`: an address of its own, or any.
 fn at(want: Want, (ip, port): (IpAddr, u16)) -> bool {
-    port == want.1 && want.0.is_none_or(|w| w == ip || w.is_unspecified())
+    (want.1 == 0 || port == want.1) && want.0.is_none_or(|w| w == ip || w.is_unspecified())
 }
 
 /// Which unit a cgroup belongs to. A cgroup's id is its directory's inode.
@@ -196,6 +212,8 @@ struct Watched {
     unit: String,
     name: String,
     at: Vec<Want>,
+    /// Where `at` leaves the port open: what else the order names of this unit, and watches there.
+    but: Vec<Want>,
     checks: Checks,
     /// Since when the port, or the connections together, are in a state.
     since: BTreeMap<&'static str, u64>,
@@ -235,7 +253,7 @@ struct Tries {
     /// The first and the last that failed since one succeeded, how many did, how most of the last did, and where.
     failed: Option<(u64, u64, u64)>,
     how: String,
-    peers: BTreeSet<IpAddr>,
+    peers: BTreeSet<String>,
     /// With a share: (when, all, failed) for each look with any, in the last half of `hold_s`. An outage shorter than the
     /// other half is then never long enough. And since when the share is too high.
     window: VecDeque<(u64, u64, u64)>,
@@ -246,7 +264,7 @@ struct Tries {
 const A_FEW: u64 = 3;
 
 impl Tries {
-    fn look(&mut self, tried: &[&Tried], check: &Check, t: u64) -> Option<Wrong> {
+    fn look(&mut self, tried: &[&Tried], check: &Check, t: u64, end: &dyn Fn(IpAddr, u16) -> String) -> Option<Wrong> {
         let sum = |of: &dyn Fn(&str) -> bool| tried.iter().filter(|a| of(&a.how)).map(|a| a.n).sum::<u64>();
         let (reached, bad) = (sum(&|h| h == "reached"), sum(&|h| h != "reached"));
         // One that was cut was reached first.
@@ -256,7 +274,7 @@ impl Tries {
                 self.peers.clear();
             }
             self.how = tried.iter().filter(|a| a.how != "reached").max_by_key(|a| a.n).map_or(String::new(), |a| a.how.clone());
-            self.peers.extend(tried.iter().filter(|a| a.how != "reached").map(|a| a.remote));
+            self.peers.extend(tried.iter().filter(|a| a.how != "reached").map(|a| end(a.remote, a.port)));
         }
         let wrong = |since, count, share| Wrong { state: "failing", since, peers: names(&self.peers), count: Some(count), outcome: Some(self.how.clone()), share };
         let Some(share) = check.share else {
@@ -293,8 +311,13 @@ pub struct Looker {
 impl Looker {
     pub fn new(order: &Order) -> Looker {
         let wants = |at: &[String]| at.iter().filter_map(|a| address(a)).collect::<Vec<_>>();
+        let named = |source: &str, unit: &String| -> Vec<Want> {
+            let of: Vec<&String> = if source == "listener" { order.listeners.iter().filter(|l| l.unit == *unit).map(|l| &l.at).collect() }
+                                   else { order.connections.iter().filter(|c| c.unit == *unit).flat_map(|c| &c.at).collect() };
+            of.into_iter().filter_map(|a| address(a)).filter(|(_, port)| *port != 0).collect()
+        };
         let watched = |source, unit: &String, name: &String, at: &[String], checks: &Checks| Watched {
-            source, unit: unit.clone(), name: name.clone(), at: wants(at), checks: checks.clone(), since: BTreeMap::new(), tries: Tries::default(), said: None };
+            source, unit: unit.clone(), name: name.clone(), at: wants(at), but: named(source, unit), checks: checks.clone(), since: BTreeMap::new(), tries: Tries::default(), said: None };
         let listeners = order.listeners.iter().map(|l| watched("listener", &l.unit, &l.at, std::slice::from_ref(&l.at), &l.checks));
         let connections = order.connections.iter().map(|c| watched("connection", &c.unit, &c.to, &c.at, &c.checks));
         Looker {
@@ -310,28 +333,37 @@ impl Looker {
             let units = &mut self.units;
             let mut wrong = Vec::new();
             let listens = w.source == "listener";
+            let open = w.at.iter().any(|a| a.1 == 0);
             let mut ours = |way: &str, end: IpAddr, port: u16, cgroup: u64| {
-                way == (if listens { "from" } else { "to" }) && w.at.iter().any(|a| at(*a, (end, port))) && (listens || units.made(&w.unit, cgroup))
+                way == (if listens { "from" } else { "to" }) && w.at.iter().any(|a| at(*a, (end, port)))
+                    && !(open && w.but.iter().any(|a| at(*a, (end, port)))) && (listens && !open || units.made(&w.unit, cgroup))
+            };
+            // Where the order does not say the port, the hit does.
+            let end = |remote: IpAddr, port: u16| match (open, listens) {
+                (false, _) => remote.to_string(),
+                (true, false) => std::net::SocketAddr::new(remote, port).to_string(),
+                (true, true) => format!("{remote} to port {port}"),
             };
             for state in STUCK {
                 let Some(check) = w.checks.get(*state) else { continue };
                 let long: Vec<_> = seen.stuck.iter().filter(|s| s.state == *state && s.ms >= check.hold_s * 1000
                     && ours(&s.way, if listens { s.local } else { s.remote }, s.port, s.cgroup)).collect();
                 if let Some(ms) = long.iter().map(|s| s.ms).max() {
-                    wrong.push(Wrong { state, since: t.saturating_sub(ms / 1000), peers: names(&long.iter().map(|s| s.remote).collect()),
+                    wrong.push(Wrong { state, since: t.saturating_sub(ms / 1000), peers: names(&long.iter().map(|s| end(s.remote, s.port)).collect()),
                                        count: Some(long.len() as u64), ..Wrong::default() });
                 }
             }
             if let Some(check) = w.checks.get("failing") {
                 let tried: Vec<_> = seen.tried.iter().filter(|a| ours("to", a.remote, a.port, a.cgroup)).collect();
-                wrong.extend(w.tries.look(&tried, check, t));
+                wrong.extend(w.tries.look(&tried, check, t, &end));
             }
             if w.checks.contains_key("absent") {
                 let open = seen.open.iter().filter(|o| ours(&o.way, o.at, o.port, o.cgroup)).map(|o| o.n).sum::<u64>();
                 wrong.extend(w.lasts("absent", |c| open < c.least.unwrap_or(1), t).map(|w| Wrong { count: Some(open), ..w }));
             }
             if listens {
-                let on: Vec<_> = seen.listening.iter().filter(|s| takes(w.at[0], s)).collect();
+                let on: Vec<_> = seen.listening.iter().filter(|s| takes(w.at[0], s)
+                    && (!open || !w.but.iter().any(|a| takes(*a, s)) && units.made(&w.unit, s.cgroup))).collect();
                 wrong.extend(w.lasts("closed", |_| on.is_empty(), t));
                 wrong.extend(w.lasts("full", |_| on.iter().any(|s| s.full), t));
             }
@@ -351,8 +383,8 @@ impl Looker {
 }
 
 /// The first few addresses, and how many more.
-fn names(of: &BTreeSet<IpAddr>) -> String {
-    let mut names = of.iter().take(PEERS).map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
+fn names(of: &BTreeSet<String>) -> String {
+    let mut names = of.iter().take(PEERS).cloned().collect::<Vec<_>>().join(", ");
     if of.len() > PEERS {
         names += &format!(" and {} more", of.len() - PEERS);
     }
@@ -389,7 +421,7 @@ mod tests {
             ("0.0.0.0:8000", "127.0.0.1", false), ("10.0.0.5:8000", "127.0.0.1", false),
             ("[::]:8000", "0.0.0.0", false), ("*:8001", "0.0.0.0", false),
         ] {
-            let mut s = Listening { on: socket.parse().unwrap(), port: 8000, v6only: false, full: false };
+            let mut s = Listening { cgroup: 0, on: socket.parse().unwrap(), port: 8000, v6only: false, full: false };
             assert_eq!(takes(address(want).unwrap(), &s), is, "{want} with a socket on {socket}");
             s.v6only = true;
             assert_eq!(takes(address(want).unwrap(), &s), is && (socket != "::" || want == "[::]:8000"), "{want}, IPv6 only");
@@ -471,7 +503,7 @@ mod tests {
         assert_eq!(look(112, serde_json::json!([stuck("from", "not-answering", "10.0.0.9", 30000)]), 1),
                    [says("10.0.0.1:5432", "not-answering", 82, "10.0.0.9", 1), says("db", "fine", 0, "", 0)]);
         assert_eq!(look(114, serde_json::json!([]), 1), [says("10.0.0.1:5432", "fine", 0, "", 0), says("logs", "absent", 112, "", 1)]);
-        assert_eq!(names(&(1..9).map(|n| IpAddr::from([10, 0, 0, n])).collect()), "10.0.0.1, 10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5 and 3 more");
+        assert_eq!(names(&(1..9).map(|n| format!("10.0.0.{n}")).collect()), "10.0.0.1, 10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5 and 3 more");
     }
 
     /// When `failing` is said of attempts, (second, how, how many), and what of it: (since, count, how, share). And when it is over.
@@ -481,7 +513,7 @@ mod tests {
         for t in 0..end {
             let now: Vec<_> = tried.iter().filter(|(at, ..)| *at == t).map(|(_, how, n)| Tried {
                 port: 1, remote: IpAddr::from([10, 0, 0, 1]), how: how.to_string(), n: *n, cgroup: 0 }).collect();
-            let wrong = tries.look(&now.iter().collect::<Vec<_>>(), &check, t);
+            let wrong = tries.look(&now.iter().collect::<Vec<_>>(), &check, t, &|ip, _| ip.to_string());
             if wrong.is_some() != was {
                 was = wrong.is_some();
                 out.push((t, wrong.map(|w| (w.since, w.count.unwrap(), w.outcome.unwrap(), w.share))));
@@ -520,6 +552,130 @@ mod tests {
         let few: Vec<_> = (0..600).flat_map(|t| [(t, "reached", 4), (t, "cut", (t % 10 == 0) as u64)]).collect();
         assert_eq!(failing(check(), &few, 600), []);
         assert_eq!(failing(check(), &[(5, "refused", 1), (100, "refused", 1)], 300), [], "one of one is no share");
+    }
+
+    /// A service that takes any port, and a client that is told where: the order names neither.
+    #[test]
+    fn what_has_no_port_is_judged_by_its_unit() {
+        let root = std::env::temp_dir().join(format!("beat-any-port-{}", std::process::id()));
+        for (dir, _) in [("system.slice/web.service", 0), ("system.slice/app.service/worker", 0), ("system.slice/other.service", 0)] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("cgroup.controllers"), "").unwrap();
+        let id = |dir: &str| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(root.join(dir)).unwrap());
+        let (web, app, other) = (id("system.slice/web.service"), id("system.slice/app.service/worker"), id("system.slice/other.service"));
+        let o = order(serde_json::json!({
+            "listeners": [{"unit": "web.service", "at": "*:*", "checks": checks(serde_json::json!({"closed": 0, "not-answering": 3}))},
+                          {"unit": "web.service", "at": "127.0.0.1:81", "checks": checks(serde_json::json!({"closed": 0}))}],
+            "connections": [{"unit": "app.service", "to": "any web", "at": ["*:*"], "checks": checks(serde_json::json!({"failing": 0, "silent": 3}))},
+                            {"unit": "app.service", "to": "db", "at": ["10.0.0.9:5432"], "checks": checks(serde_json::json!({"failing": 0}))}]}));
+        assert_eq!(arguments(&o), ["from:*:3000=web.service", "listen:*=web.service", "listen:81", "to:*:3000=app.service", "to:5432:86400000"]);
+        assert!(by_unit(&o));
+        let mut looker = Looker::new(&o);
+        looker.units.root = Box::leak(root.clone().into_boxed_path());
+        let on = |port: u16, on: &str, cgroup: u64| serde_json::json!({"on": on, "port": port, "v6only": false, "full": false, "cgroup": cgroup});
+        let tried = |port: u16, ip: &str, cgroup: u64| serde_json::json!({"port": port, "remote": ip, "how": "refused", "n": 1, "cgroup": cgroup});
+        let stuck = |way: &str, state: &str, port: u16, cgroup: u64| serde_json::json!({"way": way, "port": port, "local": "10.0.0.1", "remote": "10.0.0.7", "state": state, "ms": 4000, "cgroup": cgroup});
+        let mut look = |t: u64, s: serde_json::Value| said(looker.look(&seen(s), t)).into_iter().filter(|s| s.1 != "fine").collect::<Vec<_>>();
+        // Another unit's port is not its own, and one that the order names is not any other.
+        assert_eq!(look(1, serde_json::json!({"listening": [on(81, "127.0.0.1", web), on(40001, "0.0.0.0", other)]})), [says("*:*", "closed", 1, "", 0)]);
+        assert_eq!(look(2, serde_json::json!({"listening": [on(81, "127.0.0.1", web), on(40002, "0.0.0.0", web)],
+            "stuck": [stuck("from", "not-answering", 40002, web), stuck("from", "not-answering", 40001, other), stuck("to", "silent", 40003, other)]})),
+            [says("*:*", "not-answering", 0, "10.0.0.7 to port 40002", 1)]);
+        // Another port after a restart is as good.
+        assert_eq!(look(3, serde_json::json!({"listening": [on(81, "127.0.0.1", web), on(40009, "0.0.0.0", web)],
+            "tried": [tried(40005, "10.0.0.7", app), tried(40006, "10.0.0.8", other), tried(5432, "10.0.0.9", app)]})),
+            [says("any web", "failing", 3, "10.0.0.7:40005", 1), says("db", "failing", 3, "10.0.0.9", 1)]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// With real units on this host: what systemd names, the kernel's programs find, also after a restart.
+    /// sudo BEAT_TEST_SOCKWATCH=.../bin/sockwatch <the test binary> any_port_of_a_unit --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn any_port_of_a_unit() {
+        let (me, dir) = (std::process::id(), std::env::temp_dir().join(format!("beat-any-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (web, app) = (format!("beat-any-web-{me}.service"), format!("beat-any-app-{me}.service"));
+        struct Gone(Vec<String>, std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = Command::new("systemctl").arg("stop").args(&self.0).status();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _gone = Gone(vec![app.clone(), web.clone()], dir.clone());
+        let python = String::from_utf8(Command::new("sh").args(["-c", "command -v python3"]).output().unwrap().stdout).unwrap();
+        let start = |unit: &str, script: &str| assert!(Command::new("systemd-run").args(["--quiet", "--collect", "--unit", unit, python.trim(), "-Ic", script, dir.to_str().unwrap()])
+            .status().unwrap().success());
+        let stop = |unit: &str| assert!(Command::new("systemctl").args(["stop", unit]).status().unwrap().success());
+        let web_script = r#"
+import socket, sys, threading
+s = socket.create_server(("127.0.0.1", 0)); open(sys.argv[1] + "/port", "w").write(str(s.getsockname()[1])); keep = []
+def talk(c):
+    for l in c.makefile("rb", 0):
+        if l == b"q\n": c.sendall(b"ok\n")
+while True: c = s.accept()[0]; keep.append(c); threading.Thread(target=talk, args=(c,), daemon=True).start()"#;
+        // One server of two is not there. Its first connection hangs for as long as the other end is up.
+        let app_script = r#"
+import itertools, socket, sys, time
+hung = None
+for n in itertools.count():
+    time.sleep(.1)
+    try:
+        port = int(open(sys.argv[1] + "/port").read())
+        if not hung: hung = socket.create_connection(("127.0.0.1", port)); hung.sendall(b"hang\n")
+        c = socket.create_connection(("127.0.0.1", port if n % 2 else 1), 1); c.sendall(b"q\n"); c.recv(9); c.close()
+    except OSError: pass"#;
+        let o = order(serde_json::json!({
+            "listeners": [{"unit": web, "at": "*:*", "checks": checks(serde_json::json!({"closed": 2, "not-answering": 2}))}],
+            "connections": [{"unit": app, "to": "any web", "at": ["*:*"], "checks": checks(serde_json::json!({"failing": {"hold_s": 2, "share": 0.2}, "silent": 2}))}]}));
+        let sockwatch = std::env::var("BEAT_TEST_SOCKWATCH").expect("BEAT_TEST_SOCKWATCH");
+        struct Look(std::process::Child, std::sync::mpsc::Receiver<(String, String, String)>);
+        impl Drop for Look { fn drop(&mut self) { let _ = (self.0.kill(), self.0.wait()); } }
+        let look = || {
+            let mut run = Command::new(&sockwatch).args(arguments(&o)).stdout(Stdio::piped()).spawn().unwrap();
+            let (out, mut looker, (tx, rx)) = (run.stdout.take().unwrap(), Looker::new(&o), std::sync::mpsc::channel());
+            std::thread::spawn(move || for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+                for (name, state, _, peers, _) in said(looker.look(&serde_json::from_str(&line).unwrap(), crate::unix_now() as u64)) {
+                    let _ = tx.send((name, state, peers));
+                }
+            });
+            Look(run, rx)
+        };
+        // The lines until this one; it must come within 12 s.
+        let until = |l: &Look, name: &str, state: &str, peers: &str| {
+            let mut all = Vec::new();
+            loop {
+                let x = l.1.recv_timeout(Duration::from_secs(12)).unwrap_or_else(|_| panic!("no {name} {state} {peers:?} after {all:?}"));
+                all.push(x.clone());
+                if x == (name.to_string(), state.to_string(), peers.to_string()) { return all; }
+            }
+        };
+        let port = || std::fs::read_to_string(dir.join("port")).unwrap();
+        // Of this process, which is in neither unit: never said.
+        let _idle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = look();
+        until(&first, "*:*", "closed", "");
+        start(&web, web_script);
+        until(&first, "*:*", "fine", "");
+        start(&app, app_script);
+        let all = [until(&first, "*:*", "not-answering", &format!("127.0.0.1 to port {}", port())), until(&first, "any web", "failing", "127.0.0.1:1")].concat();
+        assert!(!all.iter().any(|(_, state, _)| state == "closed"), "{all:?}");
+        // One that starts now knows which end is whose, though it saw neither connect.
+        let late = look();
+        until(&late, "*:*", "not-answering", &format!("127.0.0.1 to port {}", port()));
+        // Another port and another cgroup, and the same unit.
+        let before = port();
+        stop(&web);
+        start(&web, web_script);
+        let all = until(&first, "*:*", "fine", "");
+        assert!(!all.iter().any(|(_, state, _)| state == "closed"), "{all:?}");
+        std::thread::sleep(Duration::from_secs(4));
+        assert_ne!(port(), before);
+        assert!(!first.1.try_iter().any(|(name, state, _)| name == "*:*" && state == "closed"), "it follows the port");
+        stop(&web);
+        until(&first, "*:*", "closed", "");
     }
 
     /// A service that was paused is `active`, and its port is open: its processes say what is wrong.

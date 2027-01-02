@@ -6,7 +6,12 @@
  * how long nothing has come, and how many are open. */
 enum { TO = 1, FROM = 2, LISTEN = 4, QUIET = 8, OPEN = 16 };
 
-/* A watched port: what is watched there, and how long one connection may be stuck before that is worth saying. */
+/* A systemd unit, by the name of its cgroup's directory: all it listens on, or connects to, is watched, whatever the port. */
+#define UNIT 128
+#define UNITS 128
+#define DEEP 8 /* cgroups between a socket's and its unit's */
+
+/* A watched port, or unit: what is watched there, and how long one connection may be stuck before that is worth saying. */
 struct watched_port {
 	__u64 hold;
 	__u64 way;
@@ -27,7 +32,7 @@ struct conn {
 	__u32 asked_at;	/* the byte at which `asked` began, and `owed` */
 	__u32 owed_at;
 	__u32 ping;	/* the size of the last message, if it was small, came after a pause and answered nothing */
-	__u16 port;	/* the watched one */
+	__u16 port;	/* the watched one: of the end that listens */
 	__u8 way;	/* TO or FROM, with QUIET and OPEN */
 	__u8 closed;	/* the window at the other end is 0 */
 };
@@ -35,6 +40,7 @@ struct conn {
 /* What listens on a watched port. */
 struct listening {
 	__u64 full;	/* since when clients are turned away: as many wait to be accepted as may */
+	__u64 cgroup;
 	__u8 on[16];
 	__u16 port;
 	__u8 v6only;

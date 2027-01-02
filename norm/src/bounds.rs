@@ -198,7 +198,10 @@ fn check_sockets(order: &Order, sources: &[Source], b: &Bounds) -> Result<(), St
             return bad("`at` needs 1 to 16 addresses".into());
         }
         if let Some(a) = at.iter().find(|a| a.len() > 64 || address(a).is_none()) {
-            return bad(format!("{a:?} is not ADDRESS:PORT, [ADDRESS]:PORT or *:PORT"));
+            return bad(format!("{a:?} is not ADDRESS:PORT, [ADDRESS]:PORT or *:PORT, where * for the port is any"));
+        }
+        if at.iter().any(|a| address(a).is_some_and(|(_, port)| port == 0)) && (unit == "kernel" || unit.len() > 127 || unit.contains('=')) {
+            return bad("any port is of a systemd unit, with a name of at most 127 bytes".into());
         }
         if !seen.insert((kind, unit, name)) {
             return bad("named twice".into());

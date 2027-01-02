@@ -58,23 +58,79 @@ struct {
 
 __u64 dropped = 0; /* connections past the size of the table: not watched */
 
-static __always_inline struct watched_port *watched(struct sock *sk, __u16 *port, __u8 *way)
+/* The units that are watched whatever the port, and which of them a cgroup belongs to: none is an answer too, and is kept. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, UNITS);
+	__type(key, char[UNIT]);
+	__type(value, struct watched_port);
+} units SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, struct watched_port);
+} cgroups SEC(".maps");
+
+/* The ports that these units were seen to listen on: which way a connection goes that was there before us. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u8);
+} served SEC(".maps");
+
+const volatile bool by_unit = false;
+
+static __always_inline struct watched_port *unit_of(struct sock *sk)
+{
+	struct cgroup *g;
+	struct watched_port *u, none = {};
+	__u64 id;
+
+	if (!by_unit)
+		return NULL;
+	g = BPF_CORE_READ(sk, sk_cgrp_data.cgroup);
+	id = BPF_CORE_READ(g, kn, id);
+	u = bpf_map_lookup_elem(&cgroups, &id);
+	if (u)
+		return u;
+	u = NULL;
+	for (int i = 0; i < DEEP && g && !u; i++) {
+		char name[UNIT] = {};
+
+		bpf_probe_read_kernel_str(name, sizeof(name), BPF_CORE_READ(g, kn, name));
+		u = bpf_map_lookup_elem(&units, name);
+		g = BPF_CORE_READ(g, self.parent, cgroup);
+	}
+	bpf_map_update_elem(&cgroups, &id, u ?: &none, BPF_ANY);
+	return u;
+}
+
+/* What is watched of a socket: by its port, by its unit, or both. `way` is TO for the end that connected and FROM for the one
+ * that was connected to, or 0 where that is not known: then only the port tells. */
+static __always_inline bool watched(struct sock *sk, __u8 way, struct watched_port *is, __u16 *port)
 {
 	__u32 theirs = bpf_ntohs(sk->__sk_common.skc_dport), ours = sk->__sk_common.skc_num;
-	struct watched_port *to = bpf_map_lookup_elem(&ports, &theirs), *from;
+	struct watched_port *p = bpf_map_lookup_elem(&ports, &theirs), *u;
 
-	if (to && to->way & TO) {
-		*port = theirs;
-		*way = TO;
-		return to;
+	is->way = 0;
+	if (p && p->way & TO) {
+		is->way = TO;
+	} else if ((p = bpf_map_lookup_elem(&ports, &ours)) && p->way & FROM) {
+		is->way = FROM;
 	}
-	from = bpf_map_lookup_elem(&ports, &ours);
-	if (from && from->way & FROM) {
-		*port = ours;
-		*way = FROM;
-		return from;
+	if (is->way) {
+		is->way |= p->way & (QUIET | OPEN);
+		is->hold = p->hold;
 	}
-	return NULL;
+	if (way && (!is->way || is->way & way) && (u = unit_of(sk)) && u->way & way) {
+		is->hold = is->way && is->hold < u->hold ? is->hold : u->hold;
+		is->way |= way | (u->way & (QUIET | OPEN));
+	}
+	*port = is->way & TO ? theirs : ours;
+	return is->way;
 }
 
 static __always_inline bool here(struct sock *sk)
@@ -104,25 +160,28 @@ static __always_inline void local_of(struct sock *sk, __u8 *to)
 		bpf_core_read(to, 16, &sk->__sk_common.skc_v6_rcv_saddr);
 }
 
-/* Its record, made when it opens, or by on_start. */
-static __always_inline struct conn *conn(struct sock *sk, int state)
+/* Its record, made when it opens, or by on_start: one that only its unit tells is made there alone. */
+static __always_inline struct conn *conn(struct sock *sk, int state, __u8 way)
 {
 	__u64 id = (__u64)sk;
 	__u16 port, family = sk->__sk_common.skc_family;
-	__u8 way;
-	struct watched_port *p = watched(sk, &port, &way);
+	struct watched_port is;
 	struct conn *c, new = {};
 
-	if (!p || state != TCP_ESTABLISHED || !here(sk))
+	if (state != TCP_ESTABLISHED)
+		return NULL;
+	if (by_unit && (c = bpf_map_lookup_elem(&conns, &id)))
+		return c;
+	if (!watched(sk, way, &is, &port) || !here(sk))
 		return NULL;
 	c = bpf_map_lookup_elem(&conns, &id);
 	if (c || (family != AF_INET && family != AF_INET6))
 		return c;
-	new.way = way | (p->way & (QUIET | OPEN));
-	if (p->way & QUIET)
+	new.way = is.way;
+	if (is.way & QUIET)
 		new.came = bpf_ktime_get_ns();
 	new.port = port;
-	new.hold = p->hold;
+	new.hold = is.hold;
 	new.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
 	local_of(sk, new.local);
 	remote_of(sk, new.remote);
@@ -133,7 +192,7 @@ static __always_inline struct conn *conn(struct sock *sk, int state)
 
 static __always_inline struct conn *known(struct sock *sk)
 {
-	return conn(sk, sk->__sk_common.skc_state);
+	return conn(sk, sk->__sk_common.skc_state, 0);
 }
 
 /* It is not stuck in this way any more. Said from here, so that no wait is too short to be seen between two looks. */
@@ -237,10 +296,10 @@ int BPF_PROG(on_segment, struct sock *sk, struct sk_buff *skb)
 static __always_inline void tried(struct sock *sk, int err, bool cut)
 {
 	struct attempt a = { .err = err, .cut = cut };
+	struct watched_port is;
 	__u64 one = 1, *n;
-	__u8 way;
 
-	if (!watched(sk, &a.port, &way) || way != TO || !here(sk))
+	if (!watched(sk, TO, &is, &a.port) || !(is.way & TO) || !here(sk))
 		return;
 	a.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
 	remote_of(sk, a.remote);
@@ -276,12 +335,18 @@ static __always_inline bool full(struct sock *sk)
 static __always_inline void listens(struct sock *sk)
 {
 	__u32 port = sk->__sk_common.skc_num;
-	struct watched_port *p = bpf_map_lookup_elem(&ports, &port);
+	struct watched_port *p = bpf_map_lookup_elem(&ports, &port), *u = unit_of(sk);
 	struct listening l = {};
 	__u64 id = (__u64)sk;
+	__u8 yes = 1;
 
-	if (!p || !(p->way & LISTEN) || !here(sk))
+	if (!here(sk))
 		return;
+	if (u && u->way & (FROM | LISTEN))
+		bpf_map_update_elem(&served, &port, &yes, BPF_ANY);
+	if (!(p && p->way & LISTEN) && !(u && u->way & LISTEN))
+		return;
+	l.cgroup = BPF_CORE_READ(sk, sk_cgrp_data.cgroup, kn, id);
 	l.port = port;
 	l.v6only = BPF_CORE_READ_BITFIELD_PROBED(sk, __sk_common.skc_ipv6only);
 	local_of(sk, l.on);
@@ -326,6 +391,7 @@ int on_start(struct bpf_iter__tcp *ctx)
 	__u64 ns = bpf_ktime_get_ns();
 	struct sock *sk = (struct sock *)tp;
 	struct conn *c;
+	__u32 port;
 
 	if (!tp)
 		return 0;
@@ -333,7 +399,8 @@ int on_start(struct bpf_iter__tcp *ctx)
 		listens(sk);
 		return 0;
 	}
-	if (!(c = known(sk)))
+	port = sk->__sk_common.skc_num; /* what listens comes before every connection */
+	if (!(c = conn(sk, sk->__sk_common.skc_state, bpf_map_lookup_elem(&served, &port) ? FROM : TO)))
 		return 0;
 	sent = tp->lsndtime;
 	came = tp->inet_conn.icsk_ack.lrcvtime;
@@ -385,12 +452,12 @@ int BPF_PROG(on_state, struct sock *sk, int before, int after)
 	if (before == TCP_LISTEN)
 		bpf_map_delete_elem(&listeners, &id);
 	if (after == TCP_ESTABLISHED)
-		conn(sk, after);
+		conn(sk, after, before == TCP_SYN_SENT ? TO : FROM);
 	if (before == TCP_ESTABLISHED && (c = bpf_map_lookup_elem(&conns, &id))) {
 		/* Cut while an answer was to come, by a reset or by an ordinary end. An idle one is closed all day long. That the
 		 * other end is gone matters on an idle one too. */
-		if (c->asked ? after == TCP_CLOSE_WAIT || (after == TCP_CLOSE && err) :
-			       after == TCP_CLOSE && err && err != ECONNRESET && err != EPIPE)
+		if (c->way & TO && (c->asked ? after == TCP_CLOSE_WAIT || (after == TCP_CLOSE && err) :
+					       after == TCP_CLOSE && err && err != ECONNRESET && err != EPIPE))
 			tried(sk, err ?: ECONNRESET, true);
 		end(c, &c->lost, LOST); /* the first that holds says it */
 		end(c, &c->full, NOT_READING);

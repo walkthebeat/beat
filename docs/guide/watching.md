@@ -144,6 +144,7 @@ the two ends. Find the row, then read the numbers in this service's own configur
 | pattern | for example | check | leave out | the numbers are in |
 | --- | --- | --- | --- | --- |
 | request and answer | HTTP/1.1, a client that connects for each request | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
+| the same, to any one of several that a registry lists | etcd, Consul or SRV records | `*:*`, below: `failing` with a `share`, `silent`; the registry as a connection of its own | `absent` | how many there are: one bad of three is a third |
 | the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
 | a pool, kept open between requests | a service to its database, or to another service | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | the longest a request may run (`statement_timeout`), the pool's settings |
 | many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent`; `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
@@ -179,6 +180,27 @@ only on `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address, and `*:80
 the configuration, and `at` its addresses, resolved on that host. Use `*:443` where they change. The unit `kernel` is for the
 kernel's own connections, such as NFS (`*:2049`).
 
+**Where the port is not fixed,** say `*` for it. A service may take any free port and publish it in a registry (etcd, Consul, DNS SRV
+records), and its clients read there where to go. Name the service, and not the port:
+
+```json
+{"listeners": [{"unit": "catalog.service", "at": "*:*", "checks": {
+    "closed": {"hold_s": 30, "why": "a restart took 3 s in the journal, and brings another port"}}}],
+ "connections": [{"unit": "orders-api.service", "to": "catalog, from etcd", "at": ["*:*"], "checks": {
+    "failing": {"hold_s": 60, "share": 0.1, "why": "it picks one of three for each request, so one bad server is a third"}}}],
+ "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": true}},
+                 {"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]}
+```
+
+- It is all that the unit listens on, or connects to, **but what the order names of that unit by its port.** So name its etcd or its
+  database on their own, with their own checks, and let `*:*` be the rest.
+- It follows the service through restarts. `closed` then means that it listens on nothing at all. `0.0.0.0:*` leaves out what
+  listens on `127.0.0.1` only.
+- The hit says which port: `peers` is `10.42.0.17:38039`, or `10.42.0.9 to port 38039` for a listener.
+- All the ends are judged together, and the good ones hide a bad one. So give `failing` a `share`.
+- Use it only where the port moves. A named port says more: that this very one is closed.
+- It needs cgroups of version 2, and a systemd unit: not `kernel`, and not a port that systemd opens for the service.
+
 **What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
 each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
@@ -194,7 +216,7 @@ is watched, say so.
 - **Every wait of `hold_s` or longer is seen,** a single one too. The shortest is one second.
 - **Not seen:** an error inside a healthy answer, an answer that stops halfway (its server's `lost` shows it), one hung
   request among others on the same connection, a dead peer on an idle connection without heartbeats, a name that does not
-  resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and which program has a port. A port that systemd opens for a
+  resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and, where the order names a port, which program has it. A port that systemd opens for a
   service (a `.socket` unit) is open while the service is down.
 - **At the start** of a watch, a request that already hung is found by the kernel's own times, and a few are missed.
 - **Keep-alive pings** of gRPC and HTTP/2 are not waits: after a pause, a small message goes one way and as much comes back. But a

@@ -154,7 +154,7 @@ def test_the_mcp_tools(service):
 def test_the_guides_orders_are_orders():
     blocks = [json.loads(b) for b in re.findall(r"```json\n(.*?)```", order.guide(), re.S)]
     whole = [b for b in blocks if "watchpoints" in b]
-    assert len(whole) == 3 and all(wire.canonical(order.body(b)) for b in whole)
+    assert len(whole) == 4 and all(wire.canonical(order.body(b)) for b in whole)
     names = {w["source"] for b in blocks for w in b.get("watchpoints", [b])}
     assert all(f"`{n}`" in order.guide() for n in names)
 

@@ -66,7 +66,7 @@ pub type Checks = BTreeMap<String, Check>;
 pub struct Listener {
     pub unit: String,
     /// `ADDRESS:PORT` as the service is configured, `0.0.0.0:PORT` or `[::]:PORT` for every address of the host, or
-    /// `*:PORT` where any address will do.
+    /// `*:PORT` where any address will do. `*` for the port is every port that the unit listens on, such as `*:*`.
     pub at: String,
     pub checks: Checks,
 }
@@ -79,18 +79,18 @@ pub struct Connection {
     pub unit: String,
     /// The other end as the service's configuration names it, such as `db-2:5432`. A hit says it as it is here.
     pub to: String,
-    /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change.
+    /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change. `*:*` is all that the unit
+    /// connects to.
     pub at: Vec<String>,
     pub checks: Checks,
 }
 
-/// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port.
+/// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port, 0 for `*`: any.
 pub fn address(at: &str) -> Option<(Option<IpAddr>, u16)> {
-    let (addr, port) = match at.strip_prefix("*:") {
-        Some(port) => (None, port.parse().ok()?),
-        None => at.parse::<std::net::SocketAddr>().map(|a| (Some(a.ip()), a.port())).ok()?,
-    };
-    (port != 0).then_some((addr, port))
+    let (addr, port) = at.rsplit_once(':')?;
+    let port = if port == "*" { 0 } else { port.parse().ok().filter(|p| *p != 0)? };
+    let addr = if addr == "*" { None } else { Some(format!("{addr}:1").parse::<std::net::SocketAddr>().ok()?.ip()) };
+    Some((addr, port))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

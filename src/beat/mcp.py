@@ -277,13 +277,13 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                           "description": "Files and directories to watch for changes, for a watchpoint on `file`."},
                 "listeners": {"type": "array", "items": {
                     "type": "object", "required": ["unit", "at", "checks"], "properties": {
-                        "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, or *:PORT."},
+                        "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, *:PORT, or *:* for any port the unit listens on."},
                         "checks": CHECKS}},
                     "description": "Ports that should be listened on, for a watchpoint on `listener`."},
                 "connections": {"type": "array", "items": {
                     "type": "object", "required": ["unit", "to", "at", "checks"], "properties": {
                         "unit": {"type": "string"}, "to": {"type": "string", "description": "As the configuration names it."},
-                        "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, or *:PORT."},
+                        "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, *:PORT, or *:* for all else the unit connects to."},
                         "checks": CHECKS}},
                     "description": "What services connect to, for a watchpoint on `connection`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},
