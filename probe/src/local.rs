@@ -170,6 +170,8 @@ pub struct LocalHost {
     pruned_hit: RefCell<Vec<(String, String)>>,
     /// --root is not this process's /: the host's, seen from a pod (mount_table).
     other_root: bool,
+    /// The question is in a network of its own, because it calls capture(): see `host_net`.
+    own_net: bool,
     k8s: crate::k8s::Snapshot,
 }
 
@@ -196,7 +198,8 @@ impl LocalHost {
             journal: journalctl.map(|journalctl| Journal { journalctl }),
             bpf_tools,
             users: HashMap::new(), groups: HashMap::new(), notes: RefCell::new(Vec::new()), prepared: OnceCell::new(),
-            pruned: RefCell::new(HashMap::new()), pruned_hit: RefCell::new(Vec::new()), other_root, k8s: Default::default(),
+            pruned: RefCell::new(HashMap::new()), pruned_hit: RefCell::new(Vec::new()), other_root,
+            own_net: std::env::var_os("BEAT_CAPTURE").is_some(), k8s: Default::default(),
         };
         h.users = h.id_names("/etc/passwd");
         h.groups = h.id_names("/etc/group");
@@ -256,6 +259,7 @@ impl LocalHost {
     /// The mapping a guest path falls in, and the path relative to it. `None`: not absolute, `..`, or unmapped.
     fn resolve(&self, path: &str) -> Option<(&Mapping, PathBuf)> {
         let p = normalize(path)?;
+        let p = if self.own_net { self.host_net(p) } else { p };
         for m in &self.maps {
             let rest = if m.guest == "/" {
                 Some(p.trim_start_matches('/'))
@@ -269,6 +273,16 @@ impl LocalHost {
             }
         }
         None
+    }
+
+    /// /proc/net is the network of whoever reads it. That of a question that calls capture() is empty: it reads as a host
+    /// without connections. So it is given process 1's, the host's. /proc/sys/net has no such way in, and is said.
+    fn host_net(&self, p: String) -> String {
+        if p.starts_with("/proc/sys/net") {
+            self.note(format!("{p}: in a question that calls capture() this is the sandbox's, not the host's: ask for it in another question"));
+        }
+        let rest = ["/proc/net", "/proc/self/net"].iter().find_map(|n| p.strip_prefix(n)).filter(|r| r.is_empty() || r.starts_with('/'));
+        rest.map(|r| format!("/proc/1/net{r}")).unwrap_or(p)
     }
 
     fn resolve_noted(&self, path: &str) -> Option<(&Mapping, PathBuf)> {
@@ -1063,6 +1077,25 @@ mod door_tests {
         let h = LocalHost::new(LocalConfig { root: root.clone(), maps: vec!["/".into()], tools: None, limits: ToolLimits::default(),
                                              osqueryi: None, journalctl: None, bpf_tools: None }).unwrap();
         (root, h)
+    }
+
+    #[test]
+    fn a_question_that_captures_reads_the_hosts_network() {
+        let (root, mut h) = host();
+        for (rel, text) in [("proc/net/tcp", "the sandbox's"), ("proc/1/net/tcp", "the host's")] {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), text).unwrap();
+        }
+        let read = |h: &LocalHost, p: &str| { let (m, rel) = h.resolve(p).unwrap(); String::from_utf8(m.read(&rel).unwrap()).unwrap() };
+        assert_eq!(read(&h, "/proc/net/tcp"), "the sandbox's");
+        h.own_net = true;
+        assert_eq!(read(&h, "/proc/net/tcp"), "the host's");
+        assert!(h.resolve("/proc/self/net/tcp").unwrap().1.ends_with("proc/1/net/tcp"));
+        assert!(h.resolve("/proc/net").unwrap().1.ends_with("proc/1/net"));
+        assert!(h.resolve("/proc/netstat").unwrap().1.ends_with("proc/netstat"));
+        h.resolve("/proc/sys/net/ipv4/ip_forward");
+        assert!(h.notes.borrow().iter().any(|n| n.contains("the sandbox's")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -111,6 +111,8 @@ A question is a Starlark program (`docs/probes.md`) run by `beat-probe` in a tra
   stay allowed: osquery reads systemd over D-Bus (`systemd_units`), and glibc names interfaces through one; banning
   them answered both wrong. In the host's namespace they reach abstract sockets too, which a private namespace hid;
   as `beat-question` (below), what those admit is what any unprivileged user may.
+  A question that calls `capture()` still has a network of its own. What it reads at `/proc/net` is process 1's, the host's; for
+  `/proc/sys/net` and osquery's network tables it gets the sandbox's, and a note says so for the first.
   The root-test `question_network` (`sensor/src/runner.rs`) tries each kind of socket from a question's real unit.
   Reading the host's firewall rules needs `CAP_NET_ADMIN`: to come through the sensor, as capture does.
 - **Questions run as `beat-question`, not root (2026-11-12).** As root with its capabilities bounded, a question was
