@@ -150,6 +150,34 @@ impl Units {
     }
 }
 
+/// What the processes of a unit are doing: how many in each state, such as `1 sleeping (S), 2 stopped (T)`. The letter is
+/// the kernel's. `None` where the unit has no process, or cannot be found.
+fn processes(root: &Path, unit: &str) -> Option<String> {
+    fn find(dir: &Path, unit: &str) -> Option<std::path::PathBuf> {
+        let dirs: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+        dirs.iter().find(|d| d.file_name().is_some_and(|n| n == unit)).cloned().or_else(|| dirs.iter().find_map(|d| find(d, unit)))
+    }
+    fn states(dir: &Path, out: &mut BTreeMap<char, u32>) {
+        for pid in std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default().lines() {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if let Some(state) = stat.rsplit_once(") ").and_then(|(_, s)| s.chars().next()) {
+                *out.entry(state).or_default() += 1;
+            }
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            states(&e.path(), out);
+        }
+    }
+    let (dir, mut by) = (find(root, unit)?, BTreeMap::new());
+    states(&dir, &mut by);
+    let word = |s: char| match s { 'R' => "running", 'S' | 'I' => "sleeping", 'D' => "waiting in the kernel", 'T' => "stopped", 't' => "traced", 'Z' => "dead", _ => "other" };
+    let mut said: Vec<_> = by.iter().map(|(s, n)| format!("{n} {} ({s})", word(*s))).collect();
+    if std::fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|e| e.lines().any(|l| l == "frozen 1")) {
+        said.push("the unit is frozen".into());
+    }
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
 fn walk(root: &Path, dir: &Path, out: &mut HashMap<u64, String>) {
     use std::os::unix::fs::MetadataExt;
     if let Ok(m) = std::fs::metadata(dir) {
@@ -313,8 +341,9 @@ impl Looker {
                 out.push(serde_json::json!({"source": w.source, "unit": w.unit, "name": w.name, "state": FINE}).to_string());
             }
             for x in wrong.iter().filter(|x| !was.as_ref().is_some_and(|was| was.contains(x.state))) {
+                let processes = ["not-answering", "full"].contains(&x.state).then(|| processes(self.units.root, &w.unit)).flatten();
                 out.push(serde_json::json!({"source": w.source, "unit": w.unit, "name": w.name, "state": x.state, "since": x.since,
-                                            "peers": x.peers, "count": x.count, "outcome": x.outcome, "share": x.share}).to_string());
+                                            "peers": x.peers, "count": x.count, "outcome": x.outcome, "share": x.share, "processes": processes}).to_string());
             }
         }
         out
@@ -493,6 +522,27 @@ mod tests {
         assert_eq!(failing(check(), &[(5, "refused", 1), (100, "refused", 1)], 300), [], "one of one is no share");
     }
 
+    /// A service that was paused is `active`, and its port is open: its processes say what is wrong.
+    #[test]
+    fn a_paused_service_says_so() {
+        let root = std::env::temp_dir().join(format!("beat-processes-{}", std::process::id()));
+        let (unit, worker) = (root.join("system.slice/web.service"), root.join("system.slice/web.service/worker"));
+        std::fs::create_dir_all(&worker).unwrap();
+        let mut children: Vec<_> = (0..3).map(|_| Command::new("sleep").arg("60").spawn().unwrap()).collect();
+        let pids: Vec<_> = children.iter().map(|c| c.id().to_string()).collect();
+        std::fs::write(unit.join("cgroup.procs"), &pids[0]).unwrap();
+        std::fs::write(worker.join("cgroup.procs"), pids[1..].join("\n")).unwrap();
+        assert!(Command::new("kill").args(["-STOP", &pids[1], &pids[2]]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(200));
+        let said = [processes(&root, "web.service"), processes(&root, "other.service")];
+        std::fs::write(unit.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+        let frozen = processes(&root, "web.service").unwrap();
+        children.iter_mut().for_each(|c| { let _ = (c.kill(), c.wait()); });
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(said, [Some("1 sleeping (S), 2 stopped (T)".into()), None]);
+        assert!(frozen.ends_with(", the unit is frozen"), "{frozen}");
+    }
+
     const SERVER: &str = r#"
 import socket, threading, time
 def serve(port, talk, backlog=64):
@@ -516,9 +566,10 @@ def beats(n):
         for _ in range(n): c.sendall(b"beat"); time.sleep(.5)
         time.sleep(99)
     return talk
+def pings(c): c.recv(9); c.sendall(b"ok\n"); time.sleep(1.3); c.sendall(b"p" * 17); time.sleep(99)
 def takes(c):
     while c.recv(1 << 20): pass
-more = [serve(p, t) for p, t in [(7014, answers), (7015, cuts), (7016, resets), (7017, beats(3)), (7018, beats(99)), (7019, answers), (7020, answers), (7021, takes), (7022, answers), (7023, answers)]]
+more = [serve(p, t) for p, t in [(7014, answers), (7015, cuts), (7016, resets), (7017, beats(3)), (7018, beats(99)), (7019, answers), (7020, answers), (7021, takes), (7022, answers), (7023, answers), (7026, pings)]]
 keep = [serve(7001, answers), serve(7002, answers), serve(7003, lambda c: time.sleep(99)), serve(7004, None, 2), serve(7005, answers), serve(7006, answers)]
 closes = serve(7009, None); 
 six = socket.create_server(("fd99::2:2", 7024), family=socket.AF_INET6); more.append(serve(7025, answers))
@@ -545,6 +596,8 @@ c = to(7003); c.setblocking(False)
 try:
     while True: c.send(b"z" * 65536)
 except BlockingIOError: pass
+def sends_back(c): ask(c, b"q\n"); c.sendall(c.makefile("rb", 0).read(17))
+threading.Thread(target=sends_back, args=(to(7026),), daemon=True).start()
 for _ in range(3): to(7004)
 def one_more():
     try: to(7004)
@@ -626,8 +679,8 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
             at(7015, stuck(3)), at(7016, stuck(3)), at(7017, serde_json::json!({"quiet": 3})), at(7018, serde_json::json!({"quiet": 3})),
             at(7019, serde_json::json!({"absent": {"hold_s": 3, "least": 2}})), at(7020, serde_json::json!({"absent": {"hold_s": 3, "least": 1}})),
             at(7021, stuck(3)), at(7022, stuck(3)), at(7023, stuck(3)),
-            to(&unit, "7024", &["[fd99::2:2]:7024"], stuck(3)), at(7025, stuck(3))]}));
-        let mut server = order(serde_json::json!({"listeners": ([7001, 7002, 7003, 7004, 7005, 7006, 7009, 7021, 7023].map(|p|
+            to(&unit, "7024", &["[fd99::2:2]:7024"], stuck(3)), at(7025, stuck(3)), at(7026, stuck(3))]}));
+        let mut server = order(serde_json::json!({"listeners": ([7001, 7002, 7003, 7004, 7005, 7006, 7009, 7021, 7023, 7026].map(|p|
             serde_json::json!({"unit": "s", "at": format!("0.0.0.0:{p}"), "checks": checks(if p == 7004 { serde_json::json!({"full": 3}) } else {
                 let hold = if p == 7006 { 1 } else { 3 };
                 serde_json::json!({"closed": 3, "full": 3, "lost": 3, "not-reading": 3, "not-answering": hold})})})))}));
@@ -686,9 +739,14 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
                 ("7019", "absent", "", ""),
                 ("7022", "failing", "10.99.2.2", "no port left"),
             ]);
-            // Nothing of: 7005, which is busy; another service's; any of the 4; one that is reset when idle; a heart that beats; a
+            // Nothing of: 7026, where a ping was sent back; 7005, which is busy; another service's; any of the 4; one that is reset when idle; a heart that beats; a
             // long upload.
             let mut last: BTreeSet<_> = want.iter().map(|(name, state, ..)| (name.clone(), state.clone())).collect();
+            // Found at the start, it is only the one that sent last.
+            if !first {
+                want.extend(expect(&[("7026", "silent", "10.99.2.2", "")]));
+                last.insert(("7026".into(), "silent".into()));
+            }
             if first {
                 last.insert(("7012".into(), "failing".into())); // the program waits still
                 want.extend(expect(&[("7012", "failing", "10.99.2.2", "timeout"), ("7006", "silent", "10.99.2.2", "")])); // one wait of 1.5 s
@@ -711,6 +769,8 @@ while True: ask(busy, b"q\n", b"q\n"); time.sleep(.001)"#;
                 want.extend(expect(&[("0.0.0.0:7006", "not-answering", "10.99.1.2", ""), ("0.0.0.0:7001", "not-answering", "10.99.1.2", "")]));
                 last.insert(("0.0.0.0:7001".into(), "not-answering".into()));
             } else {
+                want.extend(expect(&[("0.0.0.0:7026", "not-answering", "10.99.1.2", "")]));
+                last.insert(("0.0.0.0:7026".into(), "not-answering".into()));
                 // The request came in one tick of the kernel's clock with the answer before it: by its times it was answered.
                 server.retain(|s| s.0 != "0.0.0.0:7001");
                 server_at_last.retain(|s| s.0 != "0.0.0.0:7001");

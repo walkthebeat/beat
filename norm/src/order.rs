@@ -119,6 +119,9 @@ pub struct Watchpoint {
     /// The source's fields that split observations into series.
     #[serde(default)]
     pub key: Vec<String>,
+    /// Observations that are none of this watchpoint's: by field, the values to leave out.
+    #[serde(default, rename = "except", skip_serializing_if = "BTreeMap::is_empty")]
+    pub but: BTreeMap<String, Vec<String>>,
     pub measure: Measure,
     #[serde(default)]
     pub model: ModelSpec,
@@ -247,6 +250,9 @@ pub struct Hit {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<f64>,
+    /// For a service that does not answer: what its processes were doing at that moment, such as `3 stopped (T)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<String>,
 }
 
 /// One series' value in the interval just closed, and what its model expected (None while it learns), with the
@@ -320,7 +326,7 @@ impl Engine {
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
         let mut out = self.due(obs.t);
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
-            if wp.source != obs.source {
+            if wp.source != obs.source || wp.but.iter().any(|(f, not)| obs.fields.get(f).is_some_and(|v| not.contains(v))) {
                 continue;
             }
             let mut fields: BTreeMap<String, String> = wp
@@ -367,6 +373,7 @@ impl Engine {
                                 out.push(Hit {
                                     change: Some(state.into()), by: Some(by as f64), count: obs.count.map(|n| n as u64), share: obs.value,
                                     peers: obs.fields.get("peers").cloned(), outcome: obs.fields.get("outcome").cloned(),
+                                    processes: obs.fields.get("processes").cloned(),
                                     ..hit(&self.order, wp, k.fields.clone(), obs.t, "state")
                                 });
                             }
@@ -530,6 +537,7 @@ fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, tr
         peers: None,
         outcome: None,
         share: None,
+        processes: None,
     }
 }
 

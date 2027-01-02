@@ -111,8 +111,15 @@ pub fn check(order: &Order, sources: &[Source], b: &Bounds, now: u64) -> Result<
             }
             fields.extend(m.keys());
         }
+        fields.extend(wp.but.keys());
         if let Some(f) = fields.iter().find(|f| !source.fields.contains(&f.as_str())) {
             return bad(format!("source {:?} has no field {f:?}: it has {:?}", wp.source, source.fields));
+        }
+        if wp.but.values().any(|v| v.is_empty() || v.len() > 64 || v.iter().any(|v| v.is_empty() || v.len() > 256)) {
+            return bad("`except` needs 1 to 64 values for each field, of 1 to 256 bytes".into());
+        }
+        if wp.measure == Measure::State && !wp.but.is_empty() {
+            return bad("`except` is not for a state: leave the listener or the connection out of the order".into());
         }
         if wp.key.len() > b.key_fields {
             return bad(format!("{} key fields: at most {}", wp.key.len(), b.key_fields));

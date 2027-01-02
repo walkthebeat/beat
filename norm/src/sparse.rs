@@ -1,6 +1,7 @@
 //! The sparse-count model: the rate of a rare thing (restarts, OOM kills, failed logins), with each interval's
 //! count judged as a Poisson draw at the learned rate. It catches the first occurrence and bursts, which the level
-//! model cannot: a counter that is almost always zero has no useful mean and variance.
+//! model cannot: a counter that is almost always zero has no useful mean and variance. After the first occurrence, the
+//! counter's floor holds here too: however rare, a count within it is not worth reporting.
 
 use crate::{Change, CounterSpec, Model, Settings};
 
@@ -8,7 +9,7 @@ pub(crate) struct Sparse {
     /// Expected count per interval: the mean over the last `n` intervals (at most the horizon).
     rate: f64,
     n: u32,
-    /// Whether the counter was ever above zero: its first occurrence is always a change.
+    /// Whether the counter was ever above zero: its first occurrence is always a change, also within the floor.
     seen: bool,
     dev: Option<Dev>,
 }
@@ -58,7 +59,7 @@ impl Sparse {
             } else {
                 return None;
             }
-        } else if score >= s.sparse_score || (x >= 1.0 && !self.seen) {
+        } else if (score >= s.sparse_score && x - self.rate > spec.floor) || (x >= 1.0 && !self.seen) {
             self.seen = true;
             self.dev = Some(Dev { since: t, peak: x, sum: x, n: 1 });
             return Some(Change::Up { by: x - self.rate, baseline: self.rate, score, model: Model::Sparse });
@@ -101,7 +102,22 @@ fn ln_factorial(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::surprise;
+    use super::*;
+
+    /// A lab run, 2027-01-01: an hourly cron job of three lines, on a unit otherwise silent, was a hit each hour under a floor of 5.
+    #[test]
+    fn a_count_within_the_floor_is_a_change_only_the_first_time() {
+        let s = Settings::default();
+        let run = |floor: f64, lines: &[f64]| {
+            let (mut m, spec) = (Sparse::unseen(&s), CounterSpec { floor, adopt: false, ..CounterSpec::default() });
+            (0..600).filter_map(|i| m.observe(i * 60, lines.get(i as usize % 60).copied().unwrap_or(0.0), &spec, &s))
+                .map(|c| matches!(c, Change::Up { .. })).collect::<Vec<_>>()
+        };
+        assert_eq!(run(5.0, &[3.0]), [true, false]);
+        assert!(run(0.0, &[3.0]).len() > 10);
+        // A burst above it is one, each time.
+        assert!(run(5.0, &[20.0, 20.0, 2.0]).len() > 10);
+    }
 
     #[test]
     fn surprise_matches_the_poisson_tail() {

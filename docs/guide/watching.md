@@ -146,7 +146,7 @@ the two ends. Find the row, then read the numbers in this service's own configur
 | request and answer | HTTP/1.1, a client that connects for each request | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
 | the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
 | a pool, kept open between requests | a service to its database, or to another service | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | the longest a request may run (`statement_timeout`), the pool's settings |
-| many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent` or `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
+| many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent`; `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
 | a bounded wait | a Kafka consumer, long polling | `silent`, well above the wait; `absent` | | `fetch.max.wait.ms` (500 ms), the client's own timeout |
 | heartbeats | RabbitMQ, WebSocket with pings | `quiet`, a little above the interval; `absent` | `silent`, unless every message is answered | the negotiated heartbeat (RabbitMQ: a frame each half of it) |
 | a stream | a PostgreSQL standby, on its host | `quiet`, `absent`, `lost` | `silent`: its reports get no answer | half of the sender's timeout (`wal_sender_timeout`) |
@@ -182,7 +182,8 @@ kernel's own connections, such as NFS (`*:2049`).
 **What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
 each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
-part of them. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 5 min looks well
+part of them. For `not-answering` and `full`, `processes` says what the service's processes were doing at that moment, with the
+kernel's letter for it: a service can be `active`, with its port open, and have `3 stopped (T)`. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 5 min looks well
 for a minute between two failures, and `back` comes too early.
 
 **Every connection has two ends,** also inside one host. Watch both where you can. When an answer is lost on its way back, the
@@ -196,6 +197,8 @@ is watched, say so.
   resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and which program has a port. A port that systemd opens for a
   service (a `.socket` unit) is open while the service is down.
 - **At the start** of a watch, a request that already hung is found by the kernel's own times, and a few are missed.
+- **Keep-alive pings** of gRPC and HTTP/2 are not waits: after a pause, a small message goes one way and as much comes back. But a
+  connection whose last message was one when the watch started looks as if it waits, until the next message.
 - With version 1 cgroups, which service made a connection is not known: all of the host's to that
   address count.
 - Where the kernel does not take the programs that look (`sensor/bpf`), the sensor says that ports and connections are not
@@ -221,7 +224,10 @@ is watched, say so.
 - **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
   **and** more than `floor` away. `k` 4 is a good start. `floor` is the smallest change you would care about, in the
   measure's own unit: 50 (MiB), 10 (percent), 0.05 (of the lines). It is what keeps a quiet series from firing over
-  nothing.
+  nothing. The first time ever that something is counted is a hit whatever the floor, once: the first error line of a service.
+- **`except`** leaves out what always has the same harmless explanation, by field:
+  `"except": {"unit": ["cron.service"]}`. It is for any field of the source, also one that is not in the key. Nothing of it is
+  counted, so name a unit only if nothing in it matters to this watchpoint.
 - **`adopt`** (default true) takes a change that lasts half an hour as the new normal. Say `false` where the old
   level is the only right one, such as an error count.
 - **`above`, `below`** fire at a fixed line, and again on the way back.
@@ -271,8 +277,8 @@ It fits most hosts. Take out what you would not act on, and add what this host i
   start from the order that is there (`beat order show VERSION --order`).
 - **Ordinary work is full of firsts.** A package upgrade or a configuration run is dozens of new programs and log
   lines. Read them together, by time, as one event.
-- **Numbered names are always new:** `session-21.scope`, or a job with its date in its name. Leave `unit` out of the key
-  where they are common.
+- **Numbered names are always new,** such as a job with its date in its name. Leave `unit` out of the key where they are common.
+  Login sessions are one name, `session-<*>.scope`.
 
 ## Setting it
 
@@ -327,7 +333,7 @@ No hits means nothing only where the state is `watching`.
    with the hit's watchpoint and key and a time before it, and it says each interval's value, what was expected, and
    since when it departs. Without a watchpoint, it lists every series departing now.
 4. **Conclude, with the evidence:** a fault, ordinary, or not known.
-5. **Improve the order.** If it was ordinary and will happen again, narrow the watchpoint or raise its floor. If a
+5. **Improve the order.** If it was ordinary and will happen again, leave it out (`except`), narrow the watchpoint or raise its floor. If a
    fault was seen late, or by luck, add the watchpoint that would have seen it.
 
 | field | means |

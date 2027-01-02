@@ -158,6 +158,16 @@ static __always_inline void end(struct conn *c, __u64 *since, __u64 state)
 	bpf_ringbuf_submit(e, 0);
 }
 
+/* Keep-alive of gRPC and HTTP/2: after a pause, one end sends a ping, and the other sends it back. No answer to that is due,
+ * though it was sent last. What a segment carries is not read, so it is told by this: small, unasked, after a second or more
+ * in which nothing went either way, and then as much comes back. */
+static __always_inline __u32 ping(struct tcp_sock *tp, __u32 size)
+{
+	__u32 now = bpf_jiffies64(), sent = now - tp->lsndtime, came = now - tp->inet_conn.icsk_ack.lrcvtime;
+
+	return size <= PING && (sent < came ? sent : came) * tick_ms >= 1000 ? size : 0;
+}
+
 /* Everything that is sent goes through here, what the kernel encrypts too. */
 SEC("fentry/tcp_sendmsg_locked")
 int BPF_PROG(on_send, struct sock *sk, struct msghdr *msg, size_t size)
@@ -167,8 +177,16 @@ int BPF_PROG(on_send, struct sock *sk, struct msghdr *msg, size_t size)
 
 	if (!c || !(tp = bpf_skc_to_tcp_sock(sk)))
 		return 0;
-	if (c->way & FROM)
+	if (c->way & FROM) {
+		c->ping = c->owed ? 0 : ping(tp, size);
 		end(c, &c->owed, NOT_ANSWERING);
+	} else if (c->ping) {
+		bool back = size == c->ping;
+
+		c->ping = 0;
+		if (back)
+			return 0;
+	}
 	if (!c->asked || tp->write_seq - c->asked_at >= LARGE) {
 		c->asked = bpf_ktime_get_ns();
 		c->asked_at = tp->write_seq;
@@ -191,8 +209,12 @@ int BPF_PROG(on_segment, struct sock *sk, struct sk_buff *skb)
 	/* What comes is the next byte, and not one after a hole. */
 	if (skb->len > th.doff * 4 && (__s32)(bpf_ntohl(th.seq) - tp->rcv_nxt) <= 0 &&
 	    (__s32)(bpf_ntohl(th.seq) + skb->len - th.doff * 4 - tp->rcv_nxt) > 0) {
+		__u32 size = skb->len - th.doff * 4;
+		bool back = c->way & FROM && c->ping == size;
+
+		c->ping = c->way & TO && !c->asked ? ping(tp, size) : 0;
 		end(c, &c->asked, SILENT);
-		if (c->way & FROM && (!c->owed || tp->rcv_nxt - c->owed_at >= LARGE)) {
+		if (c->way & FROM && !back && (!c->owed || tp->rcv_nxt - c->owed_at >= LARGE)) {
 			c->owed = bpf_ktime_get_ns();
 			c->owed_at = tp->rcv_nxt;
 		}

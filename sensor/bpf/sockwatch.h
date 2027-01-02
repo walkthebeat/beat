@@ -26,6 +26,7 @@ struct conn {
 	__u32 una;	/* the first byte that was not acknowledged when `lost` began */
 	__u32 asked_at;	/* the byte at which `asked` began, and `owed` */
 	__u32 owed_at;
+	__u32 ping;	/* the size of the last message, if it was small, came after a pause and answered nothing */
 	__u16 port;	/* the watched one */
 	__u8 way;	/* TO or FROM, with QUIET and OPEN */
 	__u8 closed;	/* the window at the other end is 0 */
@@ -43,6 +44,9 @@ enum { SILENT, LOST, NOT_READING, NOT_ANSWERING, IS_QUIET };
 
 /* Who sends this much is still asking, or answering, and does not wait yet. */
 #define LARGE 65536
+
+/* A ping is smaller, and what comes back is as large. */
+#define PING 64
 
 /* A connection that was stuck for `hold` or longer, and is not any more. */
 struct ended {

@@ -153,3 +153,22 @@ fn a_state_hits_once_and_so_does_its_end() {
     assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(20.0), None));
     assert_eq!((e.due_at(), e.due(500)), (None, vec![]));
 }
+
+/// An hourly job that is always harmless is left out by name, and the rest of the source still counts.
+#[test]
+fn what_an_order_excepts_is_not_seen() {
+    let order = |but: &str| -> Order {
+        serde_json::from_str(&format!(r#"{{"version": 1, "owner": "x", "expires": 90000, "settings": {{"learn_s": 60}}, "watchpoints": [
+            {{"id": "lines", "source": "log", "key": ["level"], "except": {but}, "measure": "each", "trigger": {{"always": true}}}}]}}"#)).unwrap()
+    };
+    let mut engine = Engine::new(order(r#"{"unit": ["cron.service"]}"#));
+    for unit in ["cron.service", "cron.service", "api.service"] {
+        engine.observe(&obs(10, "log", &[("unit", unit), ("level", "info")], None));
+    }
+    assert_eq!(engine.interval(60)[0].count, Some(1));
+    let sources = [norm::bounds::Source { name: "log", fields: &["unit", "level"], numeric: false, states: &[] }];
+    let check = |but: &str| norm::bounds::check(&order(but), &sources, &norm::bounds::Bounds::SENSOR, 0);
+    assert_eq!(check(r#"{"unit": ["cron.service"]}"#), Ok(()));
+    assert!(check(r#"{"host": ["a"]}"#).unwrap_err().contains("no field"));
+    assert!(check(r#"{"unit": []}"#).unwrap_err().contains("except"));
+}
