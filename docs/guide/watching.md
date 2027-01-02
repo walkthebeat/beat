@@ -197,8 +197,10 @@ records), and its clients read there where to go. Name the service, and not the 
 - It follows the service through restarts. `closed` then means that it listens on nothing at all. `0.0.0.0:*` leaves out what
   listens on `127.0.0.1` only.
 - The hit says which port: `peers` is `10.42.0.17:38039`, or `10.42.0.9 to port 38039` for a listener.
-- **Each end is judged by itself,** so the good ones do not hide a bad one, and `failing` needs no `share`. An end that the client no
-  longer turns to is forgotten, such as a server's old port. With a `share`, all ends are judged together, as elsewhere.
+- **Each end is judged by itself,** so the good ones do not hide a bad one, and `failing` needs no `share`. With a `share`, all
+  ends are judged together, as elsewhere.
+- An end that the client no longer turns to is forgotten, such as a server's old port, after ten attempts for each end it knows. So
+  `back` comes late: a request every 2 s to one of three servers and an old port makes 80 s. What fails meanwhile joins the same hit.
 - Use it only where the port moves. A named port says more: that this very one is closed.
 - It needs cgroups of version 2, and a systemd unit: not `kernel`, and not a port that systemd opens for the service.
 
