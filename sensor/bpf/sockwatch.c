@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /* sockwatch to:PORT:MS[:quiet][:open]... from:PORT:MS[:quiet][:open]... listen:PORT...
+ *           to:*:MS[:quiet][:open]=UNIT...     from:*:MS[:quiet][:open]=UNIT...     listen:*=UNIT...
  *
- * How the connections to and from these ports of this network namespace fare, and what listens on them: a line of JSON at
+ * How the connections to and from these ports of this network namespace fare, and what listens on them. With a UNIT, those of a
+ * systemd unit's processes, whatever the port. It writes a line of JSON at
  * once, and then one each second.
  *   stuck      the connections that are stuck, or were since the last line, for MS or longer
  *   tried      how the attempts to connect that ended since the last line did
@@ -74,7 +76,7 @@ static struct { const char *way; __u8 at[16]; __u64 cgroup; __u32 port, n; } ope
 static void count(const struct conn *c)
 {
 	const __u8 *at = c->way & TO ? c->remote : c->local;
-	__u64 cgroup = c->way & TO ? c->cgroup : 0, h = cgroup * 31 + c->port + (c->way & TO);
+	__u64 cgroup = c->cgroup, h = cgroup * 31 + c->port + (c->way & TO);
 
 	for (int i = 0; i < 16; i++)
 		h = h * 31 + at[i];
@@ -155,8 +157,8 @@ static int look(struct sockwatch_bpf *b, struct ring_buffer *over)
 	fd = bpf_map__fd(b->maps.listeners);
 	for (prev = NULL; !bpf_map_get_next_key(fd, prev, &key); prev = &at, at = key)
 		if (!bpf_map_lookup_elem(fd, &key, &l))
-			printf("%s{\"on\":\"%s\",\"port\":%u,\"v6only\":%s,\"full\":%s}", sep(), addr(l.on), l.port,
-			       l.v6only ? "true" : "false", l.full ? "true" : "false");
+			printf("%s{\"on\":\"%s\",\"port\":%u,\"v6only\":%s,\"full\":%s,\"cgroup\":%llu}", sep(), addr(l.on), l.port,
+			       l.v6only ? "true" : "false", l.full ? "true" : "false", (unsigned long long)l.cgroup);
 	said = 0;
 	printf("],\"open\":[");
 	for (size_t i = 0; i < sizeof(open_) / sizeof(*open_); i++)
@@ -188,24 +190,37 @@ int main(int argc, char **argv)
 		return fail("this namespace, or the clock's tick", errno);
 	b->rodata->netns = net.st_ino;
 	b->rodata->tick_ms = tick.tv_nsec / 1000000;
+	for (int i = 1; i < argc; i++)
+		if (strchr(argv[i], '='))
+			b->rodata->by_unit = true;
 	if ((err = sockwatch_bpf__load(b)))
 		return fail("the kernel does not take it", err);
 	for (int i = 1; i < argc; i++) {
 		struct watched_port p = {};
-		char way[8];
+		char way[8], unit[UNIT] = {}, *name = strchr(argv[i], '=');
 		__u32 port = 0;
 		unsigned long long ms = 0;
 
-		n = sscanf(argv[i], "%7[a-z]:%u:%llu", way, &port, &ms);
+		if (name) {
+			*name++ = 0;
+			if (!*name || strlen(name) >= UNIT)
+				return fprintf(stderr, "sockwatch: a unit's name is 1 to %d bytes long: %s\n", UNIT - 1, name), 2;
+			strcpy(unit, name);
+			n = sscanf(argv[i], "%7[a-z]:*:%llu", way, &ms) + !!strstr(argv[i], ":*");
+		} else {
+			n = sscanf(argv[i], "%7[a-z]:%u:%llu", way, &port, &ms);
+		}
 		__u32 also = (strstr(argv[i], ":quiet") ? QUIET : 0) | (strstr(argv[i], ":open") ? OPEN : 0);
 		__u8 bit = !strcmp(way, "to") ? TO : !strcmp(way, "from") ? FROM : !strcmp(way, "listen") ? LISTEN : 0;
-		if (n < 2 || !bit || !port || port > 65535 || (bit != LISTEN && !ms))
-			return fprintf(stderr, "sockwatch: %s is not to:PORT:MS, from:PORT:MS (then :quiet, :open) or listen:PORT\n", argv[i]), 2;
-		bpf_map_lookup_elem(bpf_map__fd(b->maps.ports), &port, &p);
+		if (n < 2 || !bit || (!name && !port) || port > 65535 || (bit != LISTEN && !ms))
+			return fprintf(stderr, "sockwatch: %s is not to:PORT:MS, from:PORT:MS (then :quiet, :open) or listen:PORT, or with * and =UNIT\n", argv[i]), 2;
+		int map = bpf_map__fd(name ? b->maps.units : b->maps.ports);
+		const void *key = name ? (void *)unit : &port;
+		bpf_map_lookup_elem(map, key, &p);
 		p.way |= bit | also;
 		if (ms && (!p.hold || ms * 1000000 < p.hold))
 			p.hold = ms * 1000000; /* the shortest: the reader has each its own */
-		if (bpf_map_update_elem(bpf_map__fd(b->maps.ports), &port, &p, BPF_ANY))
+		if (bpf_map_update_elem(map, key, &p, BPF_ANY))
 			return fail(argv[i], errno);
 	}
 	if ((err = sockwatch_bpf__attach(b)))

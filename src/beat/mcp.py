@@ -107,7 +107,7 @@ SURVEY = (
     "emit_log_summary, `logs`: each log's templates with per-host counts, parameters and examples, and a proposed "
     "curated template set. Prefer this to calling `run` host by host or to collecting raw answers and comparing them "
     "yourself (jq, grep, regexes): it is faster, and it remembers earlier surveys of the same question. If it cannot "
-    "show what you need, say what is missing. records=true adds the raw records. Probe language and builtins: `run`. "
+    "show what you need, say what is missing. Where no two hosts answered the same and the values are few, `answers` has them as `values`. records=true adds the raw records. Probe language and builtins: `run`. "
     "Kubernetes: give `cluster` and `selector` instead of `hosts` to ask the nodes that run the matching pods (the "
     "cluster sensor says which); the probe gets those pods from subjects() (the pack's `k8s-pod`: each pod's "
     "processes, throttling, memory, OOM kills, pressure and log files on its node).")
@@ -210,8 +210,8 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
             "(overnight, since a deploy), and at the start of an investigation on watched hosts. A hit says something "
             "is unlike what the host learned, never that it is a fault. A hit on a port or a connection (`trigger` state) says "
             "more: what was expected there did not hold. Investigate it. Networks are flaky and programs reconnect, so judge it "
-            "against the recovery you would expect: one that dropped and came back at once needs little, one that a service needs "
-            "and that did not come back, or keeps dropping, is a problem. `change` back says that nothing was seen wrong for a while: "
+            "against the recovery you would expect: one that a service needs "
+            "and that did not come back, or keeps dropping, is a problem. One that recovered had a cause too: unless a note explains it, look for it. `change` back says that nothing was seen wrong for a while: "
             "not something new, and not proof that it is over. What is normal there is in the order's notes "
             "(`orders/<name>.md` in the estate): read them first. A connection has two ends, and the hit is what one of them saw: go to the other end at once, also when it sent no "
             "hit, and ask that host about the same connection and the program that holds it. Where no sensor is, say so. "
@@ -264,6 +264,8 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                     "type": "object", "required": ["id", "source", "measure", "trigger"], "properties": {
                         "id": {"type": "string"}, "source": {"type": "string"},
                         "key": {"type": "array", "items": {"type": "string"}},
+                        "except": {"type": "object", "description": "What to leave out: {field: [values]}.",
+                                   "additionalProperties": {"type": "array", "items": {"type": "string"}}},
                         "measure": {"description": "first_seen, each, count, value, state, or {\"ratio\": {field: value}}."},
                         "model": {"description": "Leave out, but for a daily rhythm."},
                         "trigger": {"type": "object"}}}},
@@ -275,13 +277,13 @@ def tool_defs(guide: str | None, hosts: list[str]) -> list[types.Tool]:
                           "description": "Files and directories to watch for changes, for a watchpoint on `file`."},
                 "listeners": {"type": "array", "items": {
                     "type": "object", "required": ["unit", "at", "checks"], "properties": {
-                        "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, or *:PORT."},
+                        "unit": {"type": "string"}, "at": {"type": "string", "description": "ADDRESS:PORT, *:PORT, or *:* for any port the unit listens on."},
                         "checks": CHECKS}},
                     "description": "Ports that should be listened on, for a watchpoint on `listener`."},
                 "connections": {"type": "array", "items": {
                     "type": "object", "required": ["unit", "to", "at", "checks"], "properties": {
                         "unit": {"type": "string"}, "to": {"type": "string", "description": "As the configuration names it."},
-                        "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, or *:PORT."},
+                        "at": {"type": "array", "items": {"type": "string"}, "description": "ADDRESS:PORT, *:PORT, or *:* for all else the unit connects to."},
                         "checks": CHECKS}},
                     "description": "What services connect to, for a watchpoint on `connection`."},
                 "days": {"type": "number", "description": "How long it stands (default: as long as it may, at most 30)."},

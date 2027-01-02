@@ -26,7 +26,8 @@
 //! The fields carry names and templates, never a value read from a file; what leaves is the engine's hit, which says
 //! where, when and by how much, with a template as its hash (`egress`). What the watcher's own children do,
 //! and the sensor's units (`ours`: a question runs programs, and a check for secret files every few minutes is a new unit
-//! each time), is marked `own` and dropped by the engine.
+//! each time), is marked `own` and dropped by the engine. So is what systemd and the kernel say of the image that they run
+//! from, attached anew for each (`attached`).
 //!
 //! A source that ends, ends the watcher: one that went on without it would be quietly blind.
 //!
@@ -317,6 +318,24 @@ fn ours(unit: &str) -> bool {
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')))
 }
 
+/// Whether an entry says that a disk image was attached. Where the sensor is installed from an image, each question is a unit
+/// with that image (MountImages=): systemd first makes sure of three kernel modules, a unit each, and the kernel names the
+/// loop device. That is ten lines a question, none of which names the question. Another program's image says the same and is
+/// left out with them; what it runs is still seen.
+fn attached(kernel: bool, pid: &str, about: Option<&str>, message: &str) -> bool {
+    if kernel {
+        return message.strip_prefix("loop").and_then(|m| m.split_once(": detected capacity change from 0 to "))
+            .is_some_and(|(n, _)| n.bytes().all(|b| b.is_ascii_digit()));
+    }
+    pid == "1" && matches!(about, Some("modprobe@loop.service" | "modprobe@dm_mod.service" | "modprobe@dm_verity.service"))
+}
+
+/// A login session's unit has a number for a name, so each would be a new one.
+fn unit_name(unit: String) -> String {
+    let number = unit.strip_prefix("session-").and_then(|u| u.strip_suffix(".scope"));
+    if number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric())) { "session-<*>.scope".into() } else { unit }
+}
+
 const LEVELS: [&str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
 
 /// One journal entry (`journalctl -o json`): a `log` observation, and an `oom`, `login` or `unit-exit` one when the
@@ -335,13 +354,14 @@ fn journal_entry(line: &str, received: u64) -> Vec<Observation> {
     let t = field("__REALTIME_TIMESTAMP").and_then(|us| us.parse::<u64>().ok()).map_or(received, |us| us / 1_000_000);
     let message = field("MESSAGE").unwrap_or_default();
     let kernel = field("_TRANSPORT").as_deref() == Some("kernel");
-    let unit = field("_SYSTEMD_UNIT").or_else(|| field("SYSLOG_IDENTIFIER"))
-        .unwrap_or_else(|| if kernel { "kernel".into() } else { "-".into() });
+    let unit = unit_name(field("_SYSTEMD_UNIT").or_else(|| field("SYSLOG_IDENTIFIER"))
+        .unwrap_or_else(|| if kernel { "kernel".into() } else { "-".into() }));
     let level = field("PRIORITY").and_then(|p| p.parse::<usize>().ok()).and_then(|p| LEVELS.get(p).copied())
         .unwrap_or("info");
     let pid = field("_PID").unwrap_or_default();
     // Written by one of the sensor's units, or by systemd (always process 1) about one.
-    let own = field("_SYSTEMD_UNIT").is_some_and(|u| ours(&u)) || (pid == "1" && field("UNIT").is_some_and(|u| ours(&u)));
+    let own = field("_SYSTEMD_UNIT").is_some_and(|u| ours(&u)) || (pid == "1" && field("UNIT").is_some_and(|u| ours(&u)))
+        || attached(kernel, &pid, field("UNIT").as_deref(), &message);
     let mut out = vec![obs(t, "log", &[("unit", unit.clone()), ("level", level.into()),
                                        ("template", template(&message)), ("pid", pid)])];
     if kernel {
@@ -372,7 +392,7 @@ fn journal_entry(line: &str, received: u64) -> Vec<Observation> {
             None
         };
         if let Some(result) = result {
-            out.push(obs(t, "unit-exit", &[("unit", subject), ("result", result)]));
+            out.push(obs(t, "unit-exit", &[("unit", unit_name(subject)), ("result", result)]));
         }
     }
     out.iter_mut().for_each(|o| o.own = own);
@@ -437,7 +457,7 @@ fn socket_line(line: &str, t: u64) -> Vec<Observation> {
     let field = |k: &str| e[k].as_str().filter(|v| !v.is_empty()).map(String::from);
     let (source, name) = if e["source"] == "listener" { ("listener", "at") } else { ("connection", "to") };
     let mut o = obs(t, source, &[]);
-    for (to, from) in [("unit", "unit"), (name, "name"), ("state", "state"), ("peers", "peers"), ("outcome", "outcome")] {
+    for (to, from) in [("unit", "unit"), (name, "name"), ("state", "state"), ("peers", "peers"), ("outcome", "outcome"), ("processes", "processes")] {
         o.fields.extend(field(from).map(|v| (to.to_string(), v)));
     }
     (o.since, o.count, o.value) = (e["since"].as_u64(), e["count"].as_f64(), e["share"].as_f64());
@@ -597,6 +617,8 @@ mod tests {
 
         let failed = r#"{"UNIT":"x.service","MESSAGE":"x.service: Failed with result 'exit-code'."}"#;
         assert_eq!(journal_entry(failed, 7)[1].fields["result"], "failed:exit-code");
+        let session = r#"{"_PID":"1","_SYSTEMD_UNIT":"session-21.scope","UNIT":"session-c3.scope","MESSAGE":"session-c3.scope: Deactivated successfully."}"#;
+        assert_eq!(journal_entry(session, 7).iter().map(|o| &o.fields["unit"][..]).collect::<Vec<_>>(), ["session-<*>.scope"; 2]);
         let binary = r#"{"MESSAGE":[104,105,32,49]}"#;
         assert_eq!(journal_entry(binary, 7)[0].fields["template"], "hi <*>");
     }
@@ -629,6 +651,13 @@ mod tests {
         assert_eq!(own(json!({"_PID": "900", "_SYSTEMD_UNIT": "user@1000.service", "USER_UNIT": walk, "MESSAGE": said})), [false, false]);
         assert_eq!(own(json!({"_PID": "901", "_SYSTEMD_UNIT": "cron.service", "UNIT": walk, "MESSAGE": said})), [false, false]);
         assert_eq!(own(json!({"_PID": "902", "SYSLOG_IDENTIFIER": "beat-sensor.service", "MESSAGE": "x"})), [false]);
+        // The image that its units run from, as Ubuntu logs it.
+        let module = json!({"_PID": "1", "_SYSTEMD_UNIT": "init.scope", "UNIT": "modprobe@dm_verity.service", "MESSAGE": "modprobe@dm_verity.service: Deactivated successfully."});
+        assert_eq!(own(module), [true, true]);
+        assert_eq!(own(json!({"_TRANSPORT": "kernel", "MESSAGE": "loop5: detected capacity change from 0 to 121024"})), [true]);
+        assert_eq!(own(json!({"_TRANSPORT": "kernel", "MESSAGE": "loop5: detected capacity change from 121024 to 0"})), [false]);
+        assert_eq!(own(json!({"_PID": "1", "UNIT": "modprobe@sd_mod.service", "MESSAGE": "x"})), [false]);
+        assert_eq!(own(json!({"_PID": "905", "UNIT": "modprobe@loop.service", "MESSAGE": "x"})), [false]);
         assert!(in_ours("0::/system.slice/beat-question-2621-31.service\n"));
         assert!(!in_ours("0::/user.slice/user-1000.slice/user@1000.service/app.slice/beat-question-1-2.service\n"));
     }

@@ -153,6 +153,8 @@ async fn once(o: &Options, without: &[&str]) -> anyhow::Result<Option<&'static s
     }
     let mut net = None;
     if let Some(p) = &sockwatch {
+        anyhow::ensure!(!crate::watch_sockets::by_unit(&order) || Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+                        "this host has cgroups of version 1, where a socket's unit is not known: name the ports");
         let mut props = net_props(common(&user, life, &hidden, &o.unit_props));
         props.extend(visible(p)?);
         let args = [vec![p.display().to_string()], crate::watch_sockets::arguments(&order)].concat();

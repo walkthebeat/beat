@@ -144,9 +144,10 @@ the two ends. Find the row, then read the numbers in this service's own configur
 | pattern | for example | check | leave out | the numbers are in |
 | --- | --- | --- | --- | --- |
 | request and answer | HTTP/1.1, a client that connects for each request | `failing`, `silent`, `lost` | `absent`: it closes after each answer | the client's timeout, the slowest ordinary answer |
+| the same, to any one of several that a registry lists | etcd, Consul or SRV records | `*:*`, below: `failing`, `silent`; the registry as a connection of its own | `absent` | how soon the client sees that the registry changed |
 | the same, on a balancer | nginx or HAProxy to four instances | each instance as a connection of its own: `failing`, `silent` | | the balancer's timeouts, and how often it tries a bad instance again |
 | a pool, kept open between requests | a service to its database, or to another service | `silent`, `failing`, `lost`; `absent` if the pool has a minimum | `quiet`: idle for hours | the longest a request may run (`statement_timeout`), the pool's settings |
-| many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent` or `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
+| many requests on one connection | gRPC, HTTP/2 | `failing`, `lost`, `absent`; `silent`; `quiet` if it sends pings | `silent` for one slow request: any other answer hides it | the keep-alive ping |
 | a bounded wait | a Kafka consumer, long polling | `silent`, well above the wait; `absent` | | `fetch.max.wait.ms` (500 ms), the client's own timeout |
 | heartbeats | RabbitMQ, WebSocket with pings | `quiet`, a little above the interval; `absent` | `silent`, unless every message is answered | the negotiated heartbeat (RabbitMQ: a frame each half of it) |
 | a stream | a PostgreSQL standby, on its host | `quiet`, `absent`, `lost` | `silent`: its reports get no answer | half of the sender's timeout (`wal_sender_timeout`) |
@@ -179,10 +180,35 @@ only on `127.0.0.1` counts as closed. `10.0.0.5:8000` is that address, and `*:80
 the configuration, and `at` its addresses, resolved on that host. Use `*:443` where they change. The unit `kernel` is for the
 kernel's own connections, such as NFS (`*:2049`).
 
+**Where the port is not fixed,** say `*` for it. A service may take any free port and publish it in a registry (etcd, Consul, DNS SRV
+records), and its clients read there where to go. Name the service, and not the port:
+
+```json
+{"listeners": [{"unit": "catalog.service", "at": "*:*", "checks": {
+    "closed": {"hold_s": 30, "why": "a restart took 3 s in the journal, and brings another port"}}}],
+ "connections": [{"unit": "orders-api.service", "to": "catalog, from etcd", "at": ["*:*"], "checks": {
+    "failing": {"hold_s": 60, "why": "it reads the registry each minute, so for that long it may turn to a server that is gone"}}}],
+ "watchpoints": [{"id": "ports", "source": "listener", "key": ["unit", "at"], "measure": "state", "trigger": {"state": true}},
+                 {"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {"state": true}}]}
+```
+
+- It is all that the unit listens on, or connects to, **but what the order names of that unit by its port.** So name its etcd or its
+  database on their own, with their own checks, and let `*:*` be the rest.
+- It follows the service through restarts. `closed` then means that it listens on nothing at all. `0.0.0.0:*` leaves out what
+  listens on `127.0.0.1` only.
+- The hit says which port: `peers` is `10.42.0.17:38039`, or `10.42.0.9 to port 38039` for a listener.
+- **Each end is judged by itself,** so the good ones do not hide a bad one, and `failing` needs no `share`. With a `share`, all
+  ends are judged together, as elsewhere.
+- An end that the client no longer turns to is forgotten, such as a server's old port, after ten attempts for each end it knows. So
+  `back` comes late: a request every 2 s to one of three servers and an old port makes 80 s. What fails meanwhile joins the same hit.
+- Use it only where the port moves. A named port says more: that this very one is closed.
+- It needs cgroups of version 2, and a systemd unit: not `kernel`, and not a port that systemd opens for the service.
+
 **What a hit says.** `change` is the check, or `back` once nothing has been wrong for a whole `interval_s`. Until then it is one fault:
 each check is said once, and requests that hang one after the other are not a hit each. `by` is how many seconds it lasted,
 `peers` the first addresses at the other end, `count` how many connections, or how many attempts failed, and `share` what
-part of them. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 90 s looks well
+part of them. For `not-answering` and `full`, `processes` says what the service's processes were doing at that moment, with the
+kernel's letter for it: a service can be `active`, with its port open, and have `3 stopped (T)`. Take an `interval_s` longer than the pause before a client tries again: a client that asks every 5 min looks well
 for a minute between two failures, and `back` comes too early.
 
 **Every connection has two ends,** also inside one host. Watch both where you can. When an answer is lost on its way back, the
@@ -193,9 +219,11 @@ is watched, say so.
 - **Every wait of `hold_s` or longer is seen,** a single one too. The shortest is one second.
 - **Not seen:** an error inside a healthy answer, an answer that stops halfway (its server's `lost` shows it), one hung
   request among others on the same connection, a dead peer on an idle connection without heartbeats, a name that does not
-  resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and which program has a port. A port that systemd opens for a
+  resolve, an address that this host itself has no route to, UDP, containers with a network of their own, and, where the order names a port, which program has it. A port that systemd opens for a
   service (a `.socket` unit) is open while the service is down.
 - **At the start** of a watch, a request that already hung is found by the kernel's own times, and a few are missed.
+- **Keep-alive pings** of gRPC and HTTP/2 are not waits: after a pause, a small message goes one way and as much comes back. But a
+  connection whose last message was one when the watch started may look as if it waits, until the next message.
 - With version 1 cgroups, which service made a connection is not known: all of the host's to that
   address count.
 - Where the kernel does not take the programs that look (`sensor/bpf`), the sensor says that ports and connections are not
@@ -221,7 +249,10 @@ is watched, say so.
 - **`departure: {k, floor, adopt}`** fires when the value is more than `k` standard deviations from what was learned,
   **and** more than `floor` away. `k` 4 is a good start. `floor` is the smallest change you would care about, in the
   measure's own unit: 50 (MiB), 10 (percent), 0.05 (of the lines). It is what keeps a quiet series from firing over
-  nothing.
+  nothing. The first time ever that something is counted is a hit whatever the floor, once: the first error line of a service.
+- **`except`** leaves out what always has the same harmless explanation, by field:
+  `"except": {"unit": ["cron.service"]}`. It is for any field of the source, also one that is not in the key. Nothing of it is
+  counted, so name a unit only if nothing in it matters to this watchpoint.
 - **`adopt`** (default true) takes a change that lasts half an hour as the new normal. Say `false` where the old
   level is the only right one, such as an error count.
 - **`above`, `below`** fire at a fixed line, and again on the way back.
@@ -271,8 +302,8 @@ It fits most hosts. Take out what you would not act on, and add what this host i
   start from the order that is there (`beat order show VERSION --order`).
 - **Ordinary work is full of firsts.** A package upgrade or a configuration run is dozens of new programs and log
   lines. Read them together, by time, as one event.
-- **Numbered names are always new:** `session-21.scope`, or a job with its date in its name. Leave `unit` out of the key
-  where they are common.
+- **Numbered names are always new,** such as a job with its date in its name. Leave `unit` out of the key where they are common.
+  Login sessions are one name, `session-<*>.scope`.
 
 ## Setting it
 
@@ -289,9 +320,9 @@ and why.
 **The notes are where an order gets better.** No choice of watchpoints is right the first time. For each, say in plain words
 what is expected there, what back to normal looks like, and what was learned since, with the date:
 
-> `price-poll` to web-1:80. Asks every 90 s, on one connection that it keeps. Back to normal is two answers in a row, so about
-> three minutes; a `back` before that says nothing. 2026-12-31: the firewall forgot the idle connection, every second
-> request was lost.
+> `report-mailer` to relay-1:25. Connects once an hour, sends and closes. Back to normal is the next mail accepted, so up to an
+> hour; a `back` before that says nothing. 2026-12-31: refused for two minutes while the relay restarted after an upgrade,
+> and the mail went out at the next try. Ordinary.
 
 After each hit that someone looked into, write down what it was: a problem, something ordinary, or a wrong check. Correct the
 check too, if it was wrong. A note changes how the next hit is read, and never whether it is sent. When what happens does not
@@ -327,7 +358,7 @@ No hits means nothing only where the state is `watching`.
    with the hit's watchpoint and key and a time before it, and it says each interval's value, what was expected, and
    since when it departs. Without a watchpoint, it lists every series departing now.
 4. **Conclude, with the evidence:** a fault, ordinary, or not known.
-5. **Improve the order.** If it was ordinary and will happen again, narrow the watchpoint or raise its floor. If a
+5. **Improve the order.** If it was ordinary and will happen again, leave it out (`except`), narrow the watchpoint or raise its floor. If a
    fault was seen late, or by luck, add the watchpoint that would have seen it.
 
 | field | means |

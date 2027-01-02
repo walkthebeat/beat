@@ -66,7 +66,7 @@ pub type Checks = BTreeMap<String, Check>;
 pub struct Listener {
     pub unit: String,
     /// `ADDRESS:PORT` as the service is configured, `0.0.0.0:PORT` or `[::]:PORT` for every address of the host, or
-    /// `*:PORT` where any address will do.
+    /// `*:PORT` where any address will do. `*` for the port is every port that the unit listens on, such as `*:*`.
     pub at: String,
     pub checks: Checks,
 }
@@ -79,18 +79,18 @@ pub struct Connection {
     pub unit: String,
     /// The other end as the service's configuration names it, such as `db-2:5432`. A hit says it as it is here.
     pub to: String,
-    /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change.
+    /// What that is on the network: `ADDRESS:PORT`, or `*:PORT` where the addresses change. `*:*` is all that the unit
+    /// connects to.
     pub at: Vec<String>,
     pub checks: Checks,
 }
 
-/// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port.
+/// `ADDRESS:PORT`, `[ADDRESS]:PORT` or `*:PORT`: the address (None for any) and the port, 0 for `*`: any.
 pub fn address(at: &str) -> Option<(Option<IpAddr>, u16)> {
-    let (addr, port) = match at.strip_prefix("*:") {
-        Some(port) => (None, port.parse().ok()?),
-        None => at.parse::<std::net::SocketAddr>().map(|a| (Some(a.ip()), a.port())).ok()?,
-    };
-    (port != 0).then_some((addr, port))
+    let (addr, port) = at.rsplit_once(':')?;
+    let port = if port == "*" { 0 } else { port.parse().ok().filter(|p| *p != 0)? };
+    let addr = if addr == "*" { None } else { Some(format!("{addr}:1").parse::<std::net::SocketAddr>().ok()?.ip()) };
+    Some((addr, port))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +119,9 @@ pub struct Watchpoint {
     /// The source's fields that split observations into series.
     #[serde(default)]
     pub key: Vec<String>,
+    /// Observations that are none of this watchpoint's: by field, the values to leave out.
+    #[serde(default, rename = "except", skip_serializing_if = "BTreeMap::is_empty")]
+    pub but: BTreeMap<String, Vec<String>>,
     pub measure: Measure,
     #[serde(default)]
     pub model: ModelSpec,
@@ -247,6 +250,9 @@ pub struct Hit {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<f64>,
+    /// For a service that does not answer: what its processes were doing at that moment, such as `3 stopped (T)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<String>,
 }
 
 /// One series' value in the interval just closed, and what its model expected (None while it learns), with the
@@ -320,7 +326,7 @@ impl Engine {
         let learning = obs.t.saturating_sub(start) < self.order.settings.learn_s;
         let mut out = self.due(obs.t);
         for (wp, wire) in self.order.watchpoints.iter().zip(&mut self.wires) {
-            if wp.source != obs.source {
+            if wp.source != obs.source || wp.but.iter().any(|(f, not)| obs.fields.get(f).is_some_and(|v| not.contains(v))) {
                 continue;
             }
             let mut fields: BTreeMap<String, String> = wp
@@ -367,6 +373,7 @@ impl Engine {
                                 out.push(Hit {
                                     change: Some(state.into()), by: Some(by as f64), count: obs.count.map(|n| n as u64), share: obs.value,
                                     peers: obs.fields.get("peers").cloned(), outcome: obs.fields.get("outcome").cloned(),
+                                    processes: obs.fields.get("processes").cloned(),
                                     ..hit(&self.order, wp, k.fields.clone(), obs.t, "state")
                                 });
                             }
@@ -530,6 +537,7 @@ fn hit(order: &Order, wp: &Watchpoint, key: BTreeMap<String, String>, t: u64, tr
         peers: None,
         outcome: None,
         share: None,
+        processes: None,
     }
 }
 

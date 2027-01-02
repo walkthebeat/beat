@@ -154,6 +154,13 @@ def test_the_mcp_tools(service):
 def test_the_guides_orders_are_orders():
     blocks = [json.loads(b) for b in re.findall(r"```json\n(.*?)```", order.guide(), re.S)]
     whole = [b for b in blocks if "watchpoints" in b]
-    assert len(whole) == 3 and all(wire.canonical(order.body(b)) for b in whole)
+    assert len(whole) == 4 and all(wire.canonical(order.body(b)) for b in whole)
     names = {w["source"] for b in blocks for w in b.get("watchpoints", [b])}
     assert all(f"`{n}`" in order.guide() for n in names)
+
+
+def test_a_group_says_what_was_wrong_with_a_service():
+    hit = {"key": {"unit": "web.service", "state": "not-answering"}, "trigger": "state", "count": 3, "peers": "10.0.0.7",
+           "processes": "3 stopped (T)"}
+    g, = order.grouped([{"at": "2027-01-02T01:53", "host": "a", "watchpoint": "ports", "hit": hit}])
+    assert g["latest"] == {"count": 3, "peers": "10.0.0.7", "processes": "3 stopped (T)"}

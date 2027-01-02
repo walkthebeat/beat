@@ -36,6 +36,23 @@ def test_report_returns_the_comparison_not_the_records(monkeypatch):
     assert "answer" in asyncio.run(ask.report("p.star", "src", records=True))["answers"][0]
 
 
+def test_report_gives_the_values_where_there_is_nothing_to_compare(monkeypatch):
+    """Two ends of a connection answer different things: a comparison of them says only that (network lab, 2027-01-02)."""
+    async def fake_ask(name, source, hosts=None, timeout=120, via="", profile=False, **target):
+        s = _survey(["a", "b"])
+        s["answers"]["b"] = {**s["answers"]["b"], "answer_hash": "h2"}
+        return s
+
+    async def fake_api(method, params=None, timeout=10):
+        return {"analysis": {}, "history_surveys": [], "logs": {}}
+
+    monkeypatch.setattr(ask, "ask", fake_ask)
+    monkeypatch.setattr(ask, "api", fake_api)
+    assert [x["values"] for x in asyncio.run(ask.report("p.star", "src"))["answers"]] == [["conf pool_max = 5"]] * 2
+    monkeypatch.setattr(ask, "VALUES_MAX", 1)
+    assert "values" not in asyncio.run(ask.report("p.star", "src"))["answers"][0]
+
+
 def test_beat_run_asks_all_hosts_in_one_survey(tmp_path, monkeypatch):
     repo = tmp_path / "est"
     (repo / "probes").mkdir(parents=True)

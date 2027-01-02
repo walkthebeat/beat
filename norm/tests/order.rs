@@ -153,3 +153,40 @@ fn a_state_hits_once_and_so_does_its_end() {
     assert_eq!((back.change.as_deref(), back.by, back.peers.as_deref()), (Some("back"), Some(20.0), None));
     assert_eq!((e.due_at(), e.due(500)), (None, vec![]));
 }
+
+/// An hourly job that is always harmless is left out by name, and the rest of the source still counts.
+#[test]
+fn what_an_order_excepts_is_not_seen() {
+    let order = |but: &str| -> Order {
+        serde_json::from_str(&format!(r#"{{"version": 1, "owner": "x", "expires": 90000, "settings": {{"learn_s": 60}}, "watchpoints": [
+            {{"id": "lines", "source": "log", "key": ["level"], "except": {but}, "measure": "each", "trigger": {{"always": true}}}}]}}"#)).unwrap()
+    };
+    let mut engine = Engine::new(order(r#"{"unit": ["cron.service"]}"#));
+    for unit in ["cron.service", "cron.service", "api.service"] {
+        engine.observe(&obs(10, "log", &[("unit", unit), ("level", "info")], None));
+    }
+    assert_eq!(engine.interval(60)[0].count, Some(1));
+    let sources = [norm::bounds::Source { name: "log", fields: &["unit", "level"], numeric: false, states: &[] }];
+    let check = |but: &str| norm::bounds::check(&order(but), &sources, &norm::bounds::Bounds::SENSOR, 0);
+    assert_eq!(check(r#"{"unit": ["cron.service"]}"#), Ok(()));
+    assert!(check(r#"{"host": ["a"]}"#).unwrap_err().contains("no field"));
+    assert!(check(r#"{"unit": []}"#).unwrap_err().contains("except"));
+}
+
+#[test]
+fn an_address_may_leave_its_port_open() {
+    use norm::address;
+    let ip = |s: &str| Some(s.parse().unwrap());
+    assert_eq!(["*:*", "0.0.0.0:*", "[::]:*", "*:80", "[fd99::1]:80"].map(address),
+               [Some((None, 0)), Some((ip("0.0.0.0"), 0)), Some((ip("::"), 0)), Some((None, 80)), Some((ip("fd99::1"), 80))]);
+    assert_eq!(["*", "*:0", "10.0.0.1", "10.0.0.1:0", "web:80", "fd99::1:80", "10.0.0.1:**"].map(address), [None; 7]);
+    let source = norm::bounds::Source { name: "connection", fields: &["unit", "to"], numeric: false, states: &["failing"] };
+    let check = |unit: &str| {
+        let order: Order = serde_json::from_str(&format!(r#"{{"version": 1, "owner": "x", "expires": 90000,
+            "connections": [{{"unit": "{unit}", "to": "any", "at": ["*:*"], "checks": {{"failing": {{"hold_s": 9, "why": "x"}}}}}}],
+            "watchpoints": [{{"id": "peers", "source": "connection", "key": ["unit", "to"], "measure": "state", "trigger": {{"state": true}}}}]}}"#)).unwrap();
+        norm::bounds::check(&order, &[source], &norm::bounds::Bounds::SENSOR, 0)
+    };
+    assert_eq!(check("app.service"), Ok(()));
+    assert!(check("kernel").unwrap_err().contains("systemd unit"));
+}
